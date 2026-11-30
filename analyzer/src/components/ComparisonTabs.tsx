@@ -1,21 +1,25 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { ProjectDuration, Task } from '../types';
 import ProjectDurationChart from './ProjectDurationChart';
 import MonthlyTimelineView from './MonthlyTimelineView';
 import { getSectionCategoryColor } from '../config/sectionPhases';
-import { 
-  daysToWeeks, 
-  formatDurationInWeeks, 
-  calculateStatistics, 
-  formatNumber 
-} from '../utils/statistics';
-import { 
-  BarChart, 
-  Bar, 
-  XAxis, 
-  YAxis, 
-  CartesianGrid, 
-  Tooltip, 
+import { formatDurationInWeeks, calculateStatistics, formatNumber, formatCurrency, toWeeks } from '../utils/statistics';
+import { isInternalProject, isWebsiteProject } from '../utils/projectFilter';
+import { REQUIRED_SECTIONS, type Phase } from '../utils/phases';
+import {
+  computeSectionDuration,
+  computeCondensedProject,
+  hasOverlappingSections,
+  type CondensedProject,
+} from '../utils/sectionAnalysis';
+import { loadTasksForProjects, UnauthorizedError } from '../utils/serverCache';
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
   ResponsiveContainer,
   Cell,
   ScatterChart,
@@ -23,942 +27,303 @@ import {
   ZAxis,
   PieChart,
   Pie,
-  Legend
+  Legend,
 } from 'recharts';
 
-// Define the specific sections we want to show
-const REQUIRED_SECTIONS = [
-  'Onboarding Phase',
-  'Mockup Phase',
-  'Development Phase',
-  'Launch'
-];
-
-// Extract constants for specific section names to improve maintainability
-// Note: Using explicit string instead of array indexing to avoid dependency on array order
-const ONBOARDING_SECTION = 'Onboarding Phase';
-
 interface ComparisonTabsProps {
-  projectDurations: (ProjectDuration & { gid?: string })[];
+  projectDurations: ProjectDuration[];
   highlightedProjects: string[];
   sortMethod: string;
-  onProjectClick?: (projectName: string) => void;
-  token?: string; // Asana API token
-  apiBase?: string; // Asana API base URL
-  preloadedTasks?: Record<string, Task[]>; // Pre-fetched tasks with first_activity_at already populated
+  onProjectClick?: (project: ProjectDuration) => void;
+  /** Bumped by the parent whenever the cache is reloaded. */
+  dataVersion: number;
 }
 
-type ComparisonMode = 'projects' | 'sections';
-type TabId = ComparisonMode | string;
+type TabId =
+  | 'projects'
+  | 'sections'
+  | 'cost-analysis'
+  | 'website-types'
+  | 'pricing-efficiency'
+  | 'monthly-timeline'
+  | 'condensed-view';
 
-const ComparisonTabs: React.FC<ComparisonTabsProps> = ({ 
-  projectDurations, 
-  highlightedProjects, 
-  sortMethod, 
+const TABS: { id: TabId; label: string }[] = [
+  { id: 'cost-analysis', label: 'Revenue Analysis' },
+  { id: 'website-types', label: 'Website Types' },
+  { id: 'pricing-efficiency', label: 'Pricing Efficiency' },
+  { id: 'monthly-timeline', label: 'Monthly Timeline' },
+  { id: 'condensed-view', label: 'Condensed View' },
+];
+
+const PIE_COLORS = ['#818CF8', '#F59E0B', '#10B981', '#EF4444', '#8B5CF6', '#06B6D4', '#EC4899'];
+
+interface SectionRow {
+  gid: string;
+  name: string;
+  weeks: number;
+  days: number;
+  completed: string;
+  assignedDate?: string;
+  highlighted: boolean;
+}
+
+const time = (value?: string) => (value ? new Date(value).getTime() : NaN);
+
+function sortSectionRows(rows: SectionRow[], sortMethod: string): SectionRow[] {
+  const sorted = [...rows];
+  const byCompleted = (dir: 1 | -1) => (a: SectionRow, b: SectionRow) => {
+    const ta = time(a.completed);
+    const tb = time(b.completed);
+    if (isNaN(ta) || isNaN(tb)) return isNaN(ta) ? (isNaN(tb) ? 0 : 1) : -1;
+    return dir * (ta - tb);
+  };
+  switch (sortMethod) {
+    case 'created-asc': // sections have no creation date; fall back to A-Z
+    case 'alpha-asc':
+      return sorted.sort((a, b) => a.name.localeCompare(b.name));
+    case 'created-desc':
+    case 'alpha-desc':
+      return sorted.sort((a, b) => b.name.localeCompare(a.name));
+    case 'completed-asc':
+      return sorted.sort(byCompleted(1));
+    case 'completed-desc':
+      return sorted.sort(byCompleted(-1));
+    case 'duration-desc':
+      return sorted.sort((a, b) => b.days - a.days);
+    case 'duration-asc':
+    default:
+      return sorted.sort((a, b) => a.days - b.days);
+  }
+}
+
+const formatShortDate = (value?: string) =>
+  value ? new Date(value).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : null;
+
+const SectionTooltip: React.FC<{ active?: boolean; payload?: Array<{ payload: SectionRow }>; section: string }> = ({
+  active,
+  payload,
+  section,
+}) => {
+  const data = active && payload && payload[0] ? payload[0].payload : null;
+  if (!data) return null;
+  const assigned = formatShortDate(data.assignedDate);
+  const completed = formatShortDate(data.completed);
+  return (
+    <div className="bg-gray-800 p-3 border border-gray-700 rounded-lg shadow-lg">
+      <p className="text-gray-200 font-bold mb-1">{data.name}</p>
+      <p className="text-cyan-400 text-sm mb-2">{section}</p>
+      {assigned ? (
+        <p className="text-gray-300 mb-1">
+          Started: <span className="text-green-400">{assigned}</span>
+        </p>
+      ) : (
+        <p className="text-orange-400 text-sm mb-1">No start date found</p>
+      )}
+      {completed && (
+        <p className="text-gray-300 mb-2">
+          Completed: <span className="text-blue-400">{completed}</span>
+        </p>
+      )}
+      <p className="text-gray-300 mt-2">
+        <span className="text-indigo-400 font-semibold">{formatDurationInWeeks(data.days)}</span>
+      </p>
+      <p className="text-gray-400 text-xs mt-1">({data.days} days)</p>
+    </div>
+  );
+};
+
+interface ScatterRow {
+  name: string;
+  weeks: number;
+  price: number;
+  weeklyRevenue: number;
+  type: string;
+}
+
+const ScatterTooltip: React.FC<{ active?: boolean; payload?: Array<{ payload: ScatterRow }> }> = ({ active, payload }) => {
+  const data = active && payload && payload[0] ? payload[0].payload : null;
+  if (!data) return null;
+  return (
+    <div className="bg-gray-800 p-3 border border-gray-700 rounded-lg shadow-lg">
+      <p className="text-gray-200 font-bold mb-1">{data.name}</p>
+      <p className="text-gray-300 text-sm">
+        Duration: <span className="text-indigo-400">{data.weeks.toFixed(1)} weeks</span>
+      </p>
+      <p className="text-gray-300 text-sm">
+        Price: <span className="text-green-400">{formatCurrency(data.price)}</span>
+      </p>
+      <p className="text-gray-300 text-sm">
+        Weekly Revenue:{' '}
+        <span className="text-yellow-400 font-semibold">
+          {data.weeklyRevenue > 0 ? `${formatCurrency(data.weeklyRevenue)}/week` : 'N/A (under 2 weeks)'}
+        </span>
+      </p>
+      <p className="text-gray-300 text-sm">
+        Type: <span className="text-cyan-400">{data.type}</span>
+      </p>
+    </div>
+  );
+};
+
+const StatCard: React.FC<{ label: string; value: string; sub?: string; note?: string }> = ({ label, value, sub, note }) => (
+  <div className="bg-gray-800 p-4 rounded-md">
+    <p className="text-sm text-gray-400">{label}</p>
+    <p className="text-2xl font-bold">{value}</p>
+    {sub && <p className="text-xs text-gray-500">{sub}</p>}
+    {note && <p className="text-xs truncate text-gray-400 mt-1">{note}</p>}
+  </div>
+);
+
+/**
+ * Loads (memoized) cached task lists for the given projects while `enabled`.
+ */
+function useProjectTasks(gids: string[], enabled: boolean, version: number) {
+  const key = gids.join(',');
+  const wantedKey = `${version}:${key}`;
+  const [state, setState] = useState<{ key: string; tasks: Record<string, Task[]> }>({ key: '', tasks: {} });
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!enabled) return undefined;
+    let cancelled = false;
+    setError('');
+    loadTasksForProjects(key ? key.split(',') : [])
+      .then((tasks) => {
+        if (!cancelled) setState({ key: wantedKey, tasks });
+      })
+      .catch((err: unknown) => {
+        if (!cancelled && !(err instanceof UnauthorizedError)) {
+          setError(err instanceof Error ? err.message : 'Failed to load task data');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, key, wantedKey]);
+
+  return {
+    tasksByGid: state.tasks,
+    loading: enabled && state.key !== wantedKey && !error,
+    error,
+  };
+}
+
+const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
+  projectDurations,
+  highlightedProjects,
+  sortMethod,
   onProjectClick,
-  token,
-  apiBase = 'https://app.asana.com/api/1.0',
-  preloadedTasks = {}
+  dataVersion,
 }) => {
   const [activeTab, setActiveTab] = useState<TabId>('projects');
-  // Start with the first required section as the default
-  const [selectedSection, setSelectedSection] = useState<string>(REQUIRED_SECTIONS[0] || '');
-  // Use our predefined sections instead of fetching from tasks
-  const availableSections = REQUIRED_SECTIONS;
+  const [selectedSection, setSelectedSection] = useState<Phase>(REQUIRED_SECTIONS[0]);
 
-  // Helper function to filter out internal/7MM projects
-  const isInternalProject = (projectName: string): boolean => {
-    const lowerName = projectName.toLowerCase();
-    // Check for 7MM or 7 Mountains anywhere in the name
-    return lowerName.includes('7mm') || 
-           lowerName.includes('7 mountains') ||
-           lowerName.includes('7 mountain') ||
-           lowerName.includes('7mc') ||
-           // Also check if the project starts with these patterns
-           /^7\s*m+/.test(lowerName);
-  };
-  
-  // Helper function to filter out non-website project types (for all tabs except Monthly Timeline)
-  const filterWebsiteProjectsOnly = (projects: typeof projectDurations) => {
-    const excludedTypes = ['video', 'photography', 'n/a', 'logo', 'branding', 'logo/branding'];
-    
-    return projects.filter(p => {
-      // Filter out non-website project types
-      if (p.type) {
-        const isExcludedType = excludedTypes.some(excluded => 
-          p.type!.toLowerCase().includes(excluded)
-        );
-        if (isExcludedType) {
-          return false;
-        }
-      }
-      
-      return true;
-    });
-  };
+  // All non-Monthly tabs compare website projects only.
+  const websiteProjects = useMemo(() => projectDurations.filter(isWebsiteProject), [projectDurations]);
+  const completedWebsiteProjects = useMemo(
+    () => websiteProjects.filter((p) => !p.inProgress && !isInternalProject(p.name) && p.type?.toLowerCase() !== 'internal'),
+    [websiteProjects]
+  );
 
-  // Fetch the first meaningful activity date from a task's history stories
-  // This includes assignments, section moves, due date changes, comments, etc.
-  // Excludes: creation and unassignment events
-  // Also excludes activities within 5 minutes of task creation (likely initial setup)
-  const fetchFirstMeaningfulActivityDate = async (taskGid: string, taskName: string, taskCreatedAt?: string): Promise<Date | null> => {
-    if (!token || !apiBase) {
-      console.warn(`Cannot fetch activity date for task ${taskName}: missing token or apiBase`);
-      return null;
+  // Task data is only needed by the Section and Condensed views.
+  const needsTasks = activeTab === 'sections' || activeTab === 'condensed-view';
+  const taskGids = useMemo(() => websiteProjects.map((p) => p.gid).filter((g): g is string => Boolean(g)), [websiteProjects]);
+  const { tasksByGid, loading: tasksLoading, error: tasksError } = useProjectTasks(taskGids, needsTasks, dataVersion);
+
+  // ---------- Section comparison ----------
+  const sectionRows = useMemo<SectionRow[]>(() => {
+    if (activeTab !== 'sections' || tasksLoading) return [];
+    const rows: SectionRow[] = [];
+    for (const project of websiteProjects) {
+      const tasks = project.gid ? tasksByGid[project.gid] : undefined;
+      if (!tasks) continue;
+      const result = computeSectionDuration(project, tasks, selectedSection);
+      // Projects without data for this phase are left out (they used to
+      // fall back to the whole project's duration, which skewed the stats).
+      if (!result || result.durationDays <= 0) continue;
+      rows.push({
+        gid: result.gid,
+        name: result.name,
+        days: result.durationDays,
+        weeks: Number(toWeeks(result.durationDays).toFixed(2)),
+        completed: result.completed,
+        assignedDate: result.assignedDate,
+        highlighted:
+          highlightedProjects.length > 0 &&
+          highlightedProjects.some((h) => result.name.toLowerCase().includes(h.toLowerCase())),
+      });
     }
+    return sortSectionRows(rows, sortMethod);
+  }, [activeTab, tasksLoading, websiteProjects, tasksByGid, selectedSection, sortMethod, highlightedProjects]);
 
-    // Minimum time after creation (5 minutes) before we consider activity as "real work"
-    const CREATION_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
-
-    try {
-      const storiesResponse = await fetch(
-        `${apiBase}/tasks/${taskGid}/stories?opt_fields=created_at,resource_type,resource_subtype,text,source,type`,
-        {
-          headers: { 'Authorization': `Bearer ${token}` }
-        }
-      );
-
-      if (!storiesResponse.ok) {
-        console.warn(`Failed to fetch stories for task ${taskName}: ${storiesResponse.statusText}`);
-        return null;
-      }
-
-      const storiesData = await storiesResponse.json();
-      
-      const taskCreationTime = taskCreatedAt ? new Date(taskCreatedAt).getTime() : 0;
-      
-      // Find the first MEANINGFUL activity story
-      // PRIORITY: Comments > Marked complete > Assignments > In Progress status > Section moves
-      // EXCLUDED: Creation, unassignment, "not started", due date changes
-      // Also skip activities within 5 minutes of creation (likely initial setup)
-      
-      for (const story of storiesData.data) {
-        if (!story.created_at) continue;
-        
-        const storyTime = new Date(story.created_at).getTime();
-        const text = (story.text || '').toLowerCase();
-        const subtype = story.resource_subtype || '';
-        
-        // Check if this activity is within the creation window (likely setup, not work)
-        const isWithinCreationWindow = taskCreationTime > 0 && (storyTime - taskCreationTime) < CREATION_WINDOW_MS;
-        
-        // === SKIP these story types (not meaningful activity) ===
-        
-        // Skip creation stories
-        if (subtype === 'added_to_project') continue;
-        if (text.includes('created this task')) continue;
-        if (text.includes('added this task')) continue;
-        
-        // Skip unassignment stories
-        if (text.includes('unassigned')) continue;
-        if (text.includes('removed assignee')) continue;
-        if (text.includes('removed from')) continue;
-        
-        // Skip "Not Started" status changes
-        if (text.includes('not started')) continue;
-        if (text.includes('to do')) continue;
-        if (text.includes('backlog')) continue;
-        
-        // Skip due date changes (can happen before work starts)
-        if (subtype === 'due_date_changed') continue;
-        if (text.includes('changed the due date')) continue;
-        if (text.includes('set the due date')) continue;
-        
-        // Skip name/description changes (often happen at creation)
-        if (subtype === 'name_changed' || subtype === 'description_changed' || subtype === 'notes_changed') continue;
-        
-        // === ACCEPT these story types (meaningful activity) ===
-        
-        // PRIORITY 1: Comments - ALWAYS meaningful, even within creation window
-        if (subtype === 'comment_added' || story.type === 'comment') {
-          return new Date(story.created_at);
-        }
-        
-        // PRIORITY 2: Marked complete/incomplete - ALWAYS meaningful
-        if (subtype === 'marked_complete' || subtype === 'marked_incomplete') {
-          return new Date(story.created_at);
-        }
-        
-        // PRIORITY 3: Assignments - always meaningful (someone took ownership)
-        if (subtype === 'assigned' || text.includes('assigned to') || text.includes('assigned this task')) {
-          return new Date(story.created_at);
-        }
-        
-        // PRIORITY 4: "In Progress" or active status changes
-        if (subtype === 'enum_custom_field_changed') {
-          // Check for progress field changes to active states
-          if (text.includes('in progress') || 
-              text.includes('in review') || 
-              text.includes('working') ||
-              text.includes('started') ||
-              text.includes('active')) {
-            return new Date(story.created_at);
-          }
-          // Skip if it's "not started" or similar inactive states
-          continue;
-        }
-        
-        // PRIORITY 5: Section moves - skip if within creation window (likely initial placement)
-        if (subtype === 'section_changed' || text.includes('moved this task') || text.includes('moved to')) {
-          // Skip moves to backlog/inbox/not started sections always
-          if (text.includes('backlog') || text.includes('inbox') || text.includes('not started')) {
-            continue;
-          }
-          // Skip ANY section move within creation window (initial placement)
-          if (isWithinCreationWindow) {
-            continue;
-          }
-          // Accept section moves after creation window
-          return new Date(story.created_at);
-        }
-        
-        // PRIORITY 6: Attachments (someone added work product)
-        if (subtype === 'attachment_added' || text.includes('attached')) {
-          return new Date(story.created_at);
-        }
-        
-        // SKIP: All subtask-related activities (they disrupt the scheme)
-        if (subtype === 'subtask_added' || text.includes('subtask')) {
-          continue;
-        }
-        
-        // Skip everything else - be conservative (no catch-all)
-      }
-
-      console.warn(`✗ No meaningful activity found for task "${taskName}" among ${storiesData.data.length} stories`);
-      return null;
-    } catch (error) {
-      console.error(`Error fetching stories for task ${taskName}:`, error);
-      return null;
+  // ---------- Condensed view ----------
+  const condensedViewData = useMemo<CondensedProject[]>(() => {
+    if (activeTab !== 'condensed-view' || tasksLoading) return [];
+    const rows: CondensedProject[] = [];
+    for (const project of websiteProjects) {
+      if (isInternalProject(project.name) || !project.gid) continue;
+      const tasks = tasksByGid[project.gid];
+      if (!tasks) continue;
+      const row = computeCondensedProject(project, tasks);
+      if (row) rows.push(row);
     }
-  };
+    return rows.sort((a, b) => a.totalDuration - b.totalDuration);
+  }, [activeTab, tasksLoading, websiteProjects, tasksByGid]);
 
-  // Helper function to sort section comparison data
-  const sortSectionData = (data: any[], sortMethod: string) => {
-    const sorted = [...data];
-    switch (sortMethod) {
-      case 'created-asc':
-      case 'created-desc':
-        // For sections, we don't have created dates, so fall back to alphabetical
-        return sortMethod === 'created-asc' 
-          ? sorted.sort((a, b) => a.name.localeCompare(b.name))
-          : sorted.sort((a, b) => b.name.localeCompare(a.name));
-      case 'completed-asc':
-        return sorted.sort((a, b) => {
-          if (!a.completed || !b.completed) return 0;
-          return new Date(a.completed).getTime() - new Date(b.completed).getTime();
-        });
-      case 'completed-desc':
-        return sorted.sort((a, b) => {
-          if (!a.completed || !b.completed) return 0;
-          return new Date(b.completed).getTime() - new Date(a.completed).getTime();
-        });
-      case 'alpha-asc':
-        return sorted.sort((a, b) => a.name.localeCompare(b.name));
-      case 'alpha-desc':
-        return sorted.sort((a, b) => b.name.localeCompare(a.name));
-      case 'duration-desc':
-        return sorted.sort((a, b) => b.duration - a.duration);
-      case 'duration-asc':
-      default:
-        return sorted.sort((a, b) => a.duration - b.duration);
-    }
-  };
+  const tabButton = (id: TabId, label: string) => (
+    <button
+      key={id}
+      className={`py-2 px-3 sm:px-4 font-medium text-sm sm:text-base ${
+        activeTab === id ? 'text-blue-400 border-b-2 border-blue-400' : 'text-gray-400 hover:text-gray-300'
+      }`}
+      onClick={() => setActiveTab(id)}
+    >
+      {label}
+    </button>
+  );
 
-  // State to hold section-specific data
-  const [projectSectionData, setProjectSectionData] = useState<
-    Record<string, { projectName: string; sectionDuration: number; completed: string; assignedDate?: string }>
-  >({});
-  
-  // Loading state for section data
-  const [sectionDataLoading, setSectionDataLoading] = useState<boolean>(false);
-  
-  // State for condensed view - holds ALL section data for each project
-  interface CondensedSectionData {
-    section: string;
-    startDate: Date | null;
-    endDate: Date | null;
-    duration: number; // in days
-  }
-  interface CondensedProjectData {
-    projectName: string;
-    projectGid?: string;
-    sections: CondensedSectionData[];
-    overallStart: Date | null;
-    overallEnd: Date | null;
-    totalDuration: number; // in days
-  }
-  const [condensedViewData, setCondensedViewData] = useState<CondensedProjectData[]>([]);
-  const [condensedViewLoading, setCondensedViewLoading] = useState<boolean>(false);
-
-  // We're using predefined sections, but we still need to preload section data
-  useEffect(() => {
-    const loadSectionData = async () => {
-      try {
-        // Just a dummy function to set up the initial state
-        
-        // Make sure we have a valid selected section
-        if (!selectedSection || !REQUIRED_SECTIONS.includes(selectedSection)) {
-          setSelectedSection(REQUIRED_SECTIONS[0] || 'Onboarding Phase');
-        }
-      } catch (err) {
-        console.error('Error loading section data:', err);
-      }
-    };
-    
-    loadSectionData();
-  }, [projectDurations, selectedSection]);
-  
-  // Map any section name to one of our required sections based on similarity
-  const mapToRequiredSection = (sectionName: string): string | null => {
-    // Direct match
-    if (REQUIRED_SECTIONS.includes(sectionName)) {
-      return sectionName;
-    }
-    
-    // Case insensitive matching
-    const lowerSectionName = sectionName.toLowerCase();
-    
-    // More precise section mapping with stronger keywords first
-    // Onboarding/Discovery Phase
-    if (lowerSectionName.includes('onboard') || 
-        lowerSectionName.includes('discovery') || 
-        lowerSectionName.includes('planning') || 
-        lowerSectionName.includes('requirements') || 
-        lowerSectionName.includes('concept') || 
-        lowerSectionName.includes('kickoff') || 
-        lowerSectionName.includes('research')) {
-      return 'Onboarding Phase';
-    } 
-    // Design/Mockup Phase 
-    else if (lowerSectionName.includes('mock') || 
-             lowerSectionName.includes('design') || 
-             lowerSectionName.includes('wireframe') || 
-             lowerSectionName.includes('prototype') || 
-             lowerSectionName.includes('ui') || 
-             lowerSectionName.includes('ux') || 
-             lowerSectionName.includes('visual') || 
-             lowerSectionName.includes('purchase') || 
-             lowerSectionName.includes('domain')) {
-      return 'Mockup Phase';
-    } 
-    // Development Phase
-    else if (lowerSectionName.includes('dev') || 
-             lowerSectionName.includes('implement') || 
-             lowerSectionName.includes('code') || 
-             lowerSectionName.includes('build') ||
-             lowerSectionName.includes('construction') || 
-             lowerSectionName.includes('programming') || 
-             lowerSectionName.includes('integration')) {
-      return 'Development Phase';
-    } 
-    // Launch Phase
-    else if (lowerSectionName.includes('launch') || 
-             lowerSectionName.includes('deploy') || 
-             lowerSectionName.includes('release') || 
-             lowerSectionName.includes('go live') ||
-             lowerSectionName.includes('publish') || 
-             lowerSectionName.includes('production') || 
-             lowerSectionName.includes('complete') || 
-             lowerSectionName.includes('finished')) {
-      return 'Launch';
-    }
-    
-    // Check for numbered or lettered sections that might indicate phases
-    if (/^(phase|step|stage|milestone)\s*[0-9a-d]/i.test(lowerSectionName)) {
-      const phaseNumber = lowerSectionName.match(/[0-9a-d]/)?.[0];
-      if (phaseNumber) {
-        if (phaseNumber === '1' || phaseNumber === 'a') return 'Onboarding Phase';
-        if (phaseNumber === '2' || phaseNumber === 'b') return 'Mockup Phase';
-        if (phaseNumber === '3' || phaseNumber === 'c') return 'Development Phase';
-        if (phaseNumber === '4' || phaseNumber === 'd') return 'Launch';
-      }
-    }
-    
-    // If no match was found, map "Unsorted" to Onboarding Phase
-    // as a catch-all to ensure we don't lose tasks
-    if (lowerSectionName === 'unsorted') {
-      return 'Onboarding Phase';
-    }
-    
-    return null;
-  };
-
-  // Extract section name from task
-  const extractSectionFromTask = (task: any): string => {
-    let rawSectionName = '';
-    
-    // 1. Use direct section property if available
-    if (task.section && typeof task.section === 'string' && task.section.trim()) {
-      rawSectionName = task.section.trim();
-    }
-    // 2. Try to extract from task name if available
-    else if (task.name) {
-      // Try to match section patterns like "Section: Task name"
-      const sectionMatch = task.name.match(/^([^:]+):/);
-      if (sectionMatch && sectionMatch[1]) {
-        rawSectionName = sectionMatch[1].trim();
-      }
-      // Try to match bracket pattern like "[Section] Task name"
-      else {
-        const bracketMatch = task.name.match(/^\[([^\]]+)\]/);
-        if (bracketMatch && bracketMatch[1]) {
-          rawSectionName = bracketMatch[1].trim();
-        }
-      }
-    }
-    
-    // If we found a section name, try to map it to one of our required sections
-    if (rawSectionName) {
-      const mappedSection = mapToRequiredSection(rawSectionName);
-      if (mappedSection) {
-        return mappedSection;
-      }
-    }
-    
-    // 3. If no section found yet, try to infer from the task name directly
-    // The task name itself might contain keywords that match a section
-    if (task.name) {
-      const directMapping = mapToRequiredSection(task.name);
-      if (directMapping) {
-        return directMapping;
-      }
-    }
-    
-    // Default to the first required section if nothing was found
-    return REQUIRED_SECTIONS[0] || 'Onboarding Phase';
-  };
-
-  // Generate section durations when a section is selected
-  useEffect(() => {
-    
-    // Skip if not in section comparison mode
-    if (activeTab !== 'sections' && !activeTab.startsWith('section-')) {
-      return;
-    }
-    
-    
-    const fetchSectionData = async () => {
-      setSectionDataLoading(true);
-      try {
-        // First, check if we have preloaded tasks from App.tsx (fastest - already in memory)
-        const hasPreloadedTasks = Object.keys(preloadedTasks).length > 0;
-        
-        // Use SERVER cache as fallback
-        const { getCachedProjects, getCachedProjectTasks } = await import('../utils/serverCache');
-        const cachedProjects = await getCachedProjects();
-        
-        // Filter to only completed projects for section comparison
-        const completedProjects = filterWebsiteProjectsOnly(projectDurations);
-        
-        
-        const sectionData: Record<string, { 
-          projectName: string; 
-          sectionDuration: number; 
-          completed: string;
-          assignedDate?: string;
-        }> = {};
-        
-        // Process each project to get section-specific durations
-        for (const project of completedProjects) {
-          
-          // Find project GID
-          let projectGid = project.gid;
-          if (!projectGid) {
-            const cachedProject = cachedProjects.find(p => p.name === project.name);
-            if (!cachedProject) continue;
-            projectGid = cachedProject.gid;
-          }
-          
-          // Get tasks: prefer preloaded tasks (already have first_activity_at), fallback to server cache
-          let tasks: Task[] | null = null;
-          if (hasPreloadedTasks && projectGid && preloadedTasks[projectGid]) {
-            tasks = preloadedTasks[projectGid] || null;
-          } else {
-            tasks = await getCachedProjectTasks(projectGid);
-          }
-
-          if (!tasks || tasks.length === 0) continue;
-
-
-          // Filter for completed tasks in the selected section
-          let sectionTasks: Task[] = [];
-          
-          // Standard processing for all projects
-          sectionTasks = tasks.filter(task => {
-            if (!task.completed || !task.completed_at || !task.created_at) return false;
-            const taskSection = extractSectionFromTask(task);
-            return mapToRequiredSection(taskSection) === selectedSection;
-          });
-          
-          if (sectionTasks.length === 0) continue;
-          
-          // Identify main tasks (not subtasks) based on naming patterns
-          // Subtasks often have patterns like "- Subtask name", "* Subtask", "  Subtask", etc.
-          const mainTasks = sectionTasks.filter(task => {
-            // Skip tasks that look like subtasks
-            const isSubtask = task.name && (
-              task.name.startsWith('-') || 
-              task.name.startsWith('*') || 
-              task.name.startsWith('  ') ||
-              task.name.startsWith('\t') ||
-              task.name.includes('subtask') ||
-              task.name.includes('sub-task')
-            );
-            
-            return !isSubtask;
-          });
-          
-          // If we don't have any main tasks, fall back to using all tasks
-          const tasksToUse = mainTasks.length > 0 ? mainTasks : sectionTasks;
-          
-          // Get the tasks sorted by creation and completion dates
-          const sortedByCreation = [...tasksToUse].sort((a, b) => 
-            new Date(a.created_at!).getTime() - new Date(b.created_at!).getTime()
-          );
-          
-          const sortedByCompletion = [...tasksToUse].sort((a, b) => 
-            new Date(a.completed_at!).getTime() - new Date(b.completed_at!).getTime()
-          );
-          
-          // Safety check - make sure we have tasks
-          if (sortedByCreation.length === 0 || sortedByCompletion.length === 0) {
-            console.warn(`No valid tasks for section "${selectedSection}" in project "${project.name}"`);
-            continue;
-          }
-          
-          // Get first and last tasks
-          const firstTask = sortedByCreation[0];
-          const lastTask = sortedByCompletion[sortedByCompletion.length - 1];
-          
-          // Safety check again
-          if (!firstTask || !lastTask || !firstTask.created_at || !lastTask.completed_at) {
-            console.warn(`Invalid task data for section "${selectedSection}" in project "${project.name}"`);
-            continue;
-          }
-          
-          const firstTaskDate = new Date(firstTask.created_at);
-          const lastTaskDate = new Date(lastTask.completed_at);
-          
-          // Fetch assignment date from the first task's history
-          let assignedDate: Date | undefined = undefined;
-          
-          // First, check if any task already has a first_activity_at or assigned_at field from cache
-          // Find the earliest activity date across all tasks by sorting chronologically
-          const tasksWithActivityDate = sortedByCreation
-            .filter(task => task.first_activity_at || task.assigned_at)
-            .sort((a, b) => {
-              // Use first_activity_at if available, otherwise fall back to assigned_at
-              const dateA = a.first_activity_at || a.assigned_at!;
-              const dateB = b.first_activity_at || b.assigned_at!;
-              return dateA.localeCompare(dateB);
-            });
-          
-          if (tasksWithActivityDate.length > 0 && tasksWithActivityDate[0]) {
-            const firstTaskWithActivity = tasksWithActivityDate[0];
-            const activityDate = firstTaskWithActivity.first_activity_at || firstTaskWithActivity.assigned_at!;
-            assignedDate = new Date(activityDate);
-          }
-          
-          // If no cached assigned_at found, fetch from task stories
-          if (!assignedDate && firstTask.gid && token && apiBase) {
-            
-            // Try to get assignment date from first task
-            // Pass created_at to filter out creation-adjacent activities
-            let tempAssignedDate = await fetchFirstMeaningfulActivityDate(firstTask.gid, firstTask.name || 'unknown', firstTask.created_at);
-            
-            // If not found, try subsequent tasks until we find one
-            if (!tempAssignedDate && sortedByCreation.length > 1) {
-              for (let i = 1; i < Math.min(5, sortedByCreation.length); i++) {
-                const nextTask = sortedByCreation[i];
-                if (nextTask && nextTask.gid) {
-                  tempAssignedDate = await fetchFirstMeaningfulActivityDate(nextTask.gid, nextTask.name || 'unknown', nextTask.created_at);
-                  if (tempAssignedDate) {
-                    break;
-                  }
-                }
-              }
-            }
-            
-            if (tempAssignedDate) {
-              assignedDate = tempAssignedDate;
-            } else {
-              console.warn(`✗ No assignment date found for "${project.name}" - "${selectedSection}" after checking ${Math.min(5, sortedByCreation.length)} tasks`);
-            }
-          }
-          
-          // If no assignment date found in any task, implement fallback logic
-          if (!assignedDate) {
-            
-            // Find the index of the current section
-            const currentSectionIndex = REQUIRED_SECTIONS.indexOf(selectedSection);
-            
-            // If this is not the first section, check when the previous section was completed
-            if (currentSectionIndex > 0) {
-              const previousSection = REQUIRED_SECTIONS[currentSectionIndex - 1];
-              
-              // Get tasks from the previous section
-              const previousSectionTasks: Task[] = [];
-              
-              tasks.forEach(task => {
-                if (!task.completed || !task.completed_at || !task.created_at) return;
-                const taskSection = extractSectionFromTask(task);
-                if (mapToRequiredSection(taskSection) === previousSection) {
-                  previousSectionTasks.push(task);
-                }
-              });
-              
-              if (previousSectionTasks.length > 0) {
-                // Find the last completed task in the previous section
-                const sortedPreviousTasks = [...previousSectionTasks].sort((a, b) => 
-                  new Date(b.completed_at!).getTime() - new Date(a.completed_at!).getTime()
-                );
-                
-                const lastPreviousTask = sortedPreviousTasks[0];
-                if (lastPreviousTask && lastPreviousTask.completed_at) {
-                  assignedDate = new Date(lastPreviousTask.completed_at);
-                }
-              }
-            }
-            
-            // Special case for Onboarding Phase: use project creation date if no other date is found
-            if (!assignedDate && selectedSection === ONBOARDING_SECTION) {
-              if (project.created) {
-                assignedDate = new Date(project.created);
-              }
-            }
-          }
-          
-          // Debug logging for section data
-          
-          // Calculate duration based on available dates
-          // Business logic:
-          // 1. Preferred: Use assignment date (from task history) to completion date
-          // 2. Onboarding Phase only: If no assignment date, use creation to completion
-          //    (Onboarding duration is measured from project creation to completion)
-          // 3. Other sections: If no assignment date, duration is 0 days
-          //    (Indicates section was never properly started/assigned)
-          let durationDays = 0;
-          const calculateDuration = (startDate: Date, endDate: Date): number => {
-            const durationMs = endDate.getTime() - startDate.getTime();
-            return Math.max(0, Math.round(durationMs / (1000 * 60 * 60 * 24)));
-          };
-          
-          if (assignedDate && lastTaskDate) {
-            // Use assignment date to completion date
-            durationDays = calculateDuration(assignedDate, lastTaskDate);
-          } else if (selectedSection === ONBOARDING_SECTION && firstTaskDate && lastTaskDate) {
-            // Special case: Onboarding Phase with no assignment date uses creation to completion date
-            durationDays = calculateDuration(firstTaskDate, lastTaskDate);
-          } else {
-            // For non-Onboarding sections with no assignment date, duration is 0
-            durationDays = 0;
-          }
-          
-          
-          // Store real section data
-          sectionData[project.name] = {
-            projectName: project.name,
-            sectionDuration: durationDays,
-            completed: lastTaskDate ? new Date(lastTaskDate).toISOString() : new Date().toISOString(),
-            assignedDate: assignedDate ? assignedDate.toISOString() : undefined
-          };
-        }
-        
-        setProjectSectionData(sectionData);
-      } catch (err) {
-        console.error('Error fetching section data:', err);
-      } finally {
-        setSectionDataLoading(false);
-      }
-    };
-    
-    fetchSectionData();
-  }, [activeTab, selectedSection, projectDurations, preloadedTasks]);
-
-  // Load data for condensed view - all sections for each project
-  useEffect(() => {
-    if (activeTab !== 'condensed-view') return;
-    
-    const loadCondensedViewData = async () => {
-      setCondensedViewLoading(true);
-      try {
-        // Use SERVER cache as the data source
-        const { getCachedProjectTasks } = await import('../utils/serverCache');
-        
-        const condensedData: CondensedProjectData[] = [];
-        
-        // Filter to only website projects
-        const websiteProjects = filterWebsiteProjectsOnly(projectDurations).filter(p => !isInternalProject(p.name));
-        
-        for (const project of websiteProjects) {
-          // Get tasks from preloaded or server cache
-          let projectTasks: Task[] = [];
-          
-          if (project.gid && preloadedTasks[project.gid]) {
-            projectTasks = preloadedTasks[project.gid] || [];
-          } else if (project.gid) {
-            try {
-              const cached = await getCachedProjectTasks(project.gid);
-              projectTasks = cached || [];
-            } catch {
-              console.warn(`No cached tasks for ${project.name}`);
-            }
-          }
-          
-          if (!projectTasks || projectTasks.length === 0) continue;
-          
-          // Group tasks by mapped section
-          const sectionTasks: Record<string, Task[]> = {};
-          
-          for (const task of projectTasks) {
-            const sectionName = extractSectionFromTask(task);
-            if (REQUIRED_SECTIONS.includes(sectionName)) {
-              if (!sectionTasks[sectionName]) {
-                sectionTasks[sectionName] = [];
-              }
-              sectionTasks[sectionName].push(task);
-            }
-          }
-          
-          // Calculate dates for each section
-          const sectionDataList: CondensedSectionData[] = [];
-          
-          for (const section of REQUIRED_SECTIONS) {
-            const tasks = sectionTasks[section] || [];
-            if (tasks.length === 0) continue;
-            
-            // Find earliest start date (first_activity_at or created_at)
-            let sectionStart: Date | null = null;
-            let sectionEnd: Date | null = null;
-            
-            for (const task of tasks) {
-              // Start date: prefer first_activity_at, fall back to created_at
-              const startDateStr = task.first_activity_at || task.created_at;
-              if (startDateStr) {
-                const startDate = new Date(startDateStr);
-                if (!sectionStart || startDate < sectionStart) {
-                  sectionStart = startDate;
-                }
-              }
-              
-              // End date: prefer completed_at, otherwise use created_at as approximation
-              const endDateStr = task.completed_at || task.created_at;
-              if (endDateStr) {
-                const endDate = new Date(endDateStr);
-                if (!sectionEnd || endDate > sectionEnd) {
-                  sectionEnd = endDate;
-                }
-              }
-            }
-            
-            if (sectionStart && sectionEnd) {
-              const duration = (sectionEnd.getTime() - sectionStart.getTime()) / (1000 * 60 * 60 * 24);
-              sectionDataList.push({
-                section,
-                startDate: sectionStart,
-                endDate: sectionEnd,
-                duration: Math.max(1, duration) // At least 1 day
-              });
-            }
-          }
-          
-          if (sectionDataList.length === 0) continue;
-          
-          // FAILSAFE: Cap all section end dates to not exceed Launch section end date
-          // Sections shouldn't extend past the project launch
-          const launchSection = sectionDataList.find(s => s.section === 'Launch');
-          if (launchSection && launchSection.endDate) {
-            const launchEndDate = launchSection.endDate;
-            
-            for (const section of sectionDataList) {
-              if (section.section !== 'Launch' && section.endDate && section.endDate > launchEndDate) {
-                section.endDate = new Date(launchEndDate);
-                
-                // If start date is also after launch, cap it too (shouldn't happen, but be safe)
-                if (section.startDate && section.startDate > launchEndDate) {
-                  section.startDate = new Date(launchEndDate);
-                }
-                
-                // Recalculate duration
-                if (section.startDate) {
-                  const newDuration = (section.endDate.getTime() - section.startDate.getTime()) / (1000 * 60 * 60 * 24);
-                  section.duration = Math.max(1, newDuration);
-                }
-              }
-            }
-          }
-          
-          // Calculate overall project dates
-          const allStarts = sectionDataList.filter(s => s.startDate).map(s => s.startDate!.getTime());
-          const allEnds = sectionDataList.filter(s => s.endDate).map(s => s.endDate!.getTime());
-          
-          const overallStart = allStarts.length > 0 ? new Date(Math.min(...allStarts)) : null;
-          const overallEnd = allEnds.length > 0 ? new Date(Math.max(...allEnds)) : null;
-          const totalDuration = overallStart && overallEnd 
-            ? (overallEnd.getTime() - overallStart.getTime()) / (1000 * 60 * 60 * 24)
-            : 0;
-          
-          condensedData.push({
-            projectName: project.name,
-            projectGid: project.gid,
-            sections: sectionDataList,
-            overallStart,
-            overallEnd,
-            totalDuration: Math.max(1, totalDuration)
-          });
-        }
-        
-        // Sort by total duration (shortest first)
-        condensedData.sort((a, b) => a.totalDuration - b.totalDuration);
-        
-        setCondensedViewData(condensedData);
-      } catch (err) {
-        console.error('Error loading condensed view data:', err);
-      } finally {
-        setCondensedViewLoading(false);
-      }
-    };
-    
-    loadCondensedViewData();
-  }, [activeTab, projectDurations, preloadedTasks]);
-
-  // Generate data for section-based comparison
-  const sectionComparisonData = useMemo(() => {
-    if (activeTab !== 'sections' && !activeTab.startsWith('section-')) return [];
-    
-    // If viewing a specific section, extract that section name
-    const sectionToCompare = activeTab === 'sections' ? selectedSection : 
-      activeTab.startsWith('section-') ? activeTab.replace('section-', '') : selectedSection;
-    
-    // For each project, create a bar data item for the chart
-    const unsortedData = projectDurations
-      .map(project => {
-        const isHighlighted = highlightedProjects.some(h => 
-          project.name.toLowerCase().includes(h.toLowerCase())
-        );
-        
-        // Use section-specific duration if available, otherwise use the project's overall duration
-        const sectionData = projectSectionData[project.name];
-        const durationInDays = sectionData ? sectionData.sectionDuration : project.duration;
-        const completedDate = sectionData ? sectionData.completed : project.completed;
-        const assignedDate = sectionData?.assignedDate;
-        
-        return {
-          name: project.name,
-          duration: daysToWeeks(durationInDays), // Convert to weeks for chart display
-          originalDuration: durationInDays, // Keep original days for tooltip
-          completed: completedDate,
-          assignedDate: assignedDate,
-          highlighted: isHighlighted,
-          section: sectionToCompare
-        };
-      })
-      .filter(item => item.duration > 0); // Only include items with valid durations
-    
-    // Apply sorting using the sortSectionData function
-    return sortSectionData(unsortedData, sortMethod);
-  }, [activeTab, selectedSection, projectDurations, highlightedProjects, projectSectionData, sortMethod]);
-
-  // Custom tooltip for section comparison
-  const SectionTooltip: React.FC<any> = ({ active, payload }) => {
-    if (!active || !payload || !payload[0]) return null;
-    
-    const data = payload[0].payload;
-    
-    const assignedDateStr = data.assignedDate
-      ? new Date(data.assignedDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
-      : null;
-    const completedDateStr = data.completed
-      ? new Date(data.completed).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
-      : null;
-    
-    return (
-      <div className="bg-gray-800 p-3 border border-gray-700 rounded-lg shadow-lg">
-        <p className="text-gray-200 font-bold mb-1">{data.name}</p>
-        <p className="text-cyan-400 text-sm mb-2">{data.section}</p>
-        
-        {assignedDateStr ? (
-          <p className="text-gray-300 mb-1">
-            Assigned: <span className="text-green-400">{assignedDateStr}</span>
-          </p>
-        ) : (
-          <p className="text-orange-400 text-sm mb-1">
-            No assignment date found
-          </p>
-        )}
-        
-        {completedDateStr && (
-          <p className="text-gray-300 mb-2">
-            Completed: <span className="text-blue-400">{completedDateStr}</span>
-          </p>
-        )}
-        
-        <p className="text-gray-300 mt-2">
-          <span className="text-indigo-400 font-semibold">{formatDurationInWeeks(data.originalDuration || data.duration * 7)}</span>
-        </p>
-        <p className="text-gray-400 text-xs mt-1">
-          ({data.originalDuration || Math.round(data.duration * 7)} days)
-        </p>
-      </div>
-    );
-  };
+  const loadingBlock = (label: string) => (
+    <div className="flex items-center justify-center py-12">
+      <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-500"></div>
+      <span className="ml-3 text-gray-400">{label}</span>
+    </div>
+  );
 
   return (
     <div className="space-y-4">
       {/* Tabs */}
       <div className="flex flex-wrap border-b border-gray-700">
-        <button
-          className={`py-2 px-3 sm:px-4 font-medium text-sm sm:text-base ${
-            activeTab === 'projects'
-              ? 'text-blue-400 border-b-2 border-blue-400'
-              : 'text-gray-400 hover:text-gray-300'
-          }`}
-          onClick={() => setActiveTab('projects')}
-        >
-          Project Overview
-        </button>
-        
+        {tabButton('projects', 'Project Overview')}
+
         <div className="relative group">
           <button
             className={`py-2 px-3 sm:px-4 font-medium flex items-center text-sm sm:text-base ${
-              activeTab === 'sections' || activeTab.startsWith('section-')
-                ? 'text-blue-400 border-b-2 border-blue-400'
-                : 'text-gray-400 hover:text-gray-300'
+              activeTab === 'sections' ? 'text-blue-400 border-b-2 border-blue-400' : 'text-gray-400 hover:text-gray-300'
             }`}
             onClick={() => setActiveTab('sections')}
+            aria-haspopup="true"
           >
             Section Comparison
-            <svg
-              className="w-3 h-3 sm:w-4 sm:h-4 ml-1"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M19 9l-7 7-7-7"
-              />
+            <svg className="w-3 h-3 sm:w-4 sm:h-4 ml-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
             </svg>
           </button>
-          
-          {/* Dropdown for section selection - pt-2 creates overlap area to prevent hover gap */}
-          <div className="absolute left-0 hidden z-10 pt-2 w-44 sm:w-48 group-hover:block">
+
+          {/* Hover/focus dropdown for section selection - pt-2 bridges the hover gap */}
+          <div className="absolute left-0 hidden z-10 pt-2 w-44 sm:w-48 group-hover:block group-focus-within:block">
             <div className="bg-gray-800 rounded-md shadow-lg border border-gray-700">
-              {availableSections.map((section: string) => (
+              {REQUIRED_SECTIONS.map((section) => (
                 <button
                   key={section}
                   className={`block w-full text-left px-3 sm:px-4 py-2 text-xs sm:text-sm ${
-                    (activeTab === 'sections' && selectedSection === section) || activeTab === `section-${section}`
+                    activeTab === 'sections' && selectedSection === section
                       ? 'bg-gray-700 text-blue-400'
                       : 'text-gray-300 hover:bg-gray-700'
                   }`}
                   onClick={() => {
                     setSelectedSection(section);
-                    setActiveTab(`section-${section}`);
+                    setActiveTab('sections');
                   }}
                 >
                   <div className="flex items-center">
@@ -974,60 +339,7 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
           </div>
         </div>
 
-        <button
-          className={`py-2 px-3 sm:px-4 font-medium text-sm sm:text-base ${
-            activeTab === 'cost-analysis'
-              ? 'text-blue-400 border-b-2 border-blue-400'
-              : 'text-gray-400 hover:text-gray-300'
-          }`}
-          onClick={() => setActiveTab('cost-analysis')}
-        >
-          Revenue Analysis
-        </button>
-
-        <button
-          className={`py-2 px-3 sm:px-4 font-medium text-sm sm:text-base ${
-            activeTab === 'website-types'
-              ? 'text-blue-400 border-b-2 border-blue-400'
-              : 'text-gray-400 hover:text-gray-300'
-          }`}
-          onClick={() => setActiveTab('website-types')}
-        >
-          Website Types
-        </button>
-
-        <button
-          className={`py-2 px-3 sm:px-4 font-medium text-sm sm:text-base ${
-            activeTab === 'pricing-efficiency'
-              ? 'text-blue-400 border-b-2 border-blue-400'
-              : 'text-gray-400 hover:text-gray-300'
-          }`}
-          onClick={() => setActiveTab('pricing-efficiency')}
-        >
-          Pricing Efficiency
-        </button>
-
-        <button
-          className={`py-2 px-3 sm:px-4 font-medium text-sm sm:text-base ${
-            activeTab === 'monthly-timeline'
-              ? 'text-blue-400 border-b-2 border-blue-400'
-              : 'text-gray-400 hover:text-gray-300'
-          }`}
-          onClick={() => setActiveTab('monthly-timeline')}
-        >
-          Monthly Timeline
-        </button>
-
-        <button
-          className={`py-2 px-3 sm:px-4 font-medium text-sm sm:text-base ${
-            activeTab === 'condensed-view'
-              ? 'text-blue-400 border-b-2 border-blue-400'
-              : 'text-gray-400 hover:text-gray-300'
-          }`}
-          onClick={() => setActiveTab('condensed-view')}
-        >
-          Condensed View
-        </button>
+        {TABS.map((t) => tabButton(t.id, t.label))}
       </div>
 
       {/* Tab content */}
@@ -1035,49 +347,49 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
         {activeTab === 'projects' && (
           <div className="mt-8">
             <ProjectDurationChart
-              durations={filterWebsiteProjectsOnly(projectDurations)}
+              durations={websiteProjects}
               highlightedProjects={highlightedProjects}
               onProjectClick={onProjectClick}
             />
           </div>
         )}
 
-        {(activeTab === 'sections' || activeTab.startsWith('section-')) && (
+        {tasksError && needsTasks && <p className="text-red-400 text-center my-4">{tasksError}</p>}
+
+        {activeTab === 'sections' && (
           <div className="mt-4">
-            <div className="mb-4 flex items-center">
-              <span className="text-lg font-semibold mr-2">
-                Comparing section: 
-              </span>
+            <div className="mb-4 flex flex-wrap items-center gap-2">
+              <label htmlFor="section-select" className="text-lg font-semibold">
+                Comparing section:
+              </label>
+              {/* A real select so the phase can be changed on touch devices/keyboard too */}
               <div className="flex items-center">
                 <div
                   className="w-4 h-4 rounded-sm mr-2"
                   style={{ backgroundColor: getSectionCategoryColor(selectedSection) }}
                 />
-                <span>{selectedSection}</span>
+                <select
+                  id="section-select"
+                  value={selectedSection}
+                  onChange={(e) => setSelectedSection(e.target.value as Phase)}
+                  className="h-9 bg-[#1e1e1e] text-gray-200 rounded-md px-2 border border-gray-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  {REQUIRED_SECTIONS.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
               </div>
-              {sectionDataLoading && (
-                <span className="ml-4 text-sm text-indigo-400 animate-pulse">Loading section data...</span>
-              )}
             </div>
 
-            {sectionDataLoading ? (
-              <div className="flex items-center justify-center py-12">
-                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-500"></div>
-                <span className="ml-3 text-gray-400">Loading section data...</span>
-              </div>
-            ) : sectionComparisonData.length > 0 ? (
+            {tasksLoading ? (
+              loadingBlock('Loading section data...')
+            ) : sectionRows.length > 0 ? (
               <ResponsiveContainer width="100%" height={300} className="sm:!h-[400px]">
-                <BarChart
-                  data={sectionComparisonData}
-                  margin={{ top: 20, right: 15, left: 10, bottom: 5 }}
-                >
+                <BarChart data={sectionRows} margin={{ top: 20, right: 15, left: 10, bottom: 5 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#4A5568" />
-                  <XAxis
-                    dataKey="name"
-                    stroke="#A0AEC0"
-                    hide={sectionComparisonData.length > 8}
-                    fontSize={12}
-                  />
+                  <XAxis dataKey="name" stroke="#A0AEC0" hide={sectionRows.length > 8} fontSize={12} />
                   <YAxis
                     stroke="#A0AEC0"
                     fontSize={12}
@@ -1087,18 +399,14 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
                       position: 'insideLeft',
                       fill: '#E2E8F0',
                       offset: 0,
-                      style: { fontWeight: 600, fontSize: 12 }
+                      style: { fontWeight: 600, fontSize: 12 },
                     }}
                   />
-                  <Tooltip content={<SectionTooltip />} />
-                  <Bar
-                    dataKey="duration"
-                    name={`${selectedSection} Duration`}
-                    maxBarSize={40}
-                  >
-                    {sectionComparisonData.map((entry, index) => (
+                  <Tooltip content={<SectionTooltip section={selectedSection} />} />
+                  <Bar dataKey="weeks" name={`${selectedSection} Duration`} maxBarSize={40}>
+                    {sectionRows.map((entry) => (
                       <Cell
-                        key={`cell-${index}`}
+                        key={entry.gid}
                         fill={entry.highlighted ? '#F59E0B' : getSectionCategoryColor(selectedSection)}
                         opacity={highlightedProjects.length > 0 ? (entry.highlighted ? 1 : 0.3) : 1}
                       />
@@ -1113,110 +421,34 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
             )}
 
             {/* Section statistics */}
-            {sectionComparisonData.length > 0 && (
+            {!tasksLoading && sectionRows.length > 0 && (
               <div className="mt-6 pt-6 border-t border-gray-700">
                 <h3 className="text-lg font-semibold mb-4">Statistics for {selectedSection}</h3>
-                
                 {(() => {
-                  // Calculate comprehensive statistics
-                  // Note: durations are ALREADY in weeks from sectionComparisonData
-                  const durationsInWeeks = sectionComparisonData.map(d => d.duration);
-                  const durationsInDays = sectionComparisonData.map(d => d.originalDuration || d.duration * 7);
-                  
-                  const statsWeeks = calculateStatistics(durationsInWeeks);
-                  const statsDays = calculateStatistics(durationsInDays);
-                  
+                  const days = sectionRows.map((d) => d.days);
+                  const stats = calculateStatistics(days);
+                  const shortest = sectionRows.reduce((a, b) => (b.days < a.days ? b : a));
+                  const longest = sectionRows.reduce((a, b) => (b.days > a.days ? b : a));
+                  const weeks = (d: number) => `${formatNumber(toWeeks(d))} weeks`;
+                  const daysLabel = (d: number) => `(${formatNumber(d)} days)`;
                   return (
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                      <div className="bg-gray-800 p-4 rounded-md">
-                        <p className="text-sm text-gray-400">Mean Duration</p>
-                        <p className="text-2xl font-bold">
-                          {formatNumber(statsWeeks.mean)} weeks
-                        </p>
-                        <p className="text-xs text-gray-500">
-                          ({formatNumber(statsDays.mean)} days)
-                        </p>
-                      </div>
-                      
-                      <div className="bg-gray-800 p-4 rounded-md">
-                        <p className="text-sm text-gray-400">Median Duration</p>
-                        <p className="text-2xl font-bold">
-                          {formatNumber(statsWeeks.median)} weeks
-                        </p>
-                        <p className="text-xs text-gray-500">
-                          ({formatNumber(statsDays.median)} days)
-                        </p>
-                      </div>
-                      
-                      <div className="bg-gray-800 p-4 rounded-md">
-                        <p className="text-sm text-gray-400">Range Duration</p>
-                        <p className="text-2xl font-bold">
-                          {formatNumber(statsWeeks.range)} weeks
-                        </p>
-                        <p className="text-xs text-gray-500">
-                          ({formatNumber(statsDays.range)} days)
-                        </p>
-                      </div>
-                      
-                      <div className="bg-gray-800 p-4 rounded-md">
-                        <p className="text-sm text-gray-400">Skewness</p>
-                        <p className="text-2xl font-bold">
-                          {formatNumber(statsWeeks.skewness, 2)}
-                        </p>
-                        <p className="text-xs text-gray-500">
-                          {statsWeeks.skewness > 0 ? 'Right-skewed' : statsWeeks.skewness < 0 ? 'Left-skewed' : 'Symmetric'}
-                        </p>
-                      </div>
-                      
-                      <div className="bg-gray-800 p-4 rounded-md">
-                        <p className="text-sm text-gray-400">Standard Deviation</p>
-                        <p className="text-2xl font-bold">
-                          {formatNumber(statsWeeks.standardDeviation)} weeks
-                        </p>
-                        <p className="text-xs text-gray-500">
-                          ({formatNumber(statsDays.standardDeviation)} days)
-                        </p>
-                      </div>
-                      
-                      <div className="bg-gray-800 p-4 rounded-md">
-                        <p className="text-sm text-gray-400">Shortest Duration</p>
-                        <p className="text-2xl font-bold">
-                          {statsWeeks.count > 0 ? `${formatNumber(statsWeeks.min || 0)} weeks` : 'N/A'}
-                        </p>
-                        <p className="text-xs text-gray-500">
-                          {statsDays.count > 0 ? `(${formatNumber(statsDays.min || 0)} days)` : ''}
-                        </p>
-                        {sectionComparisonData.length > 0 && (
-                          <p className="text-xs truncate text-gray-400 mt-1">
-                            {sectionComparisonData[0]?.name || ''}
-                          </p>
-                        )}
-                      </div>
-                      
-                      <div className="bg-gray-800 p-4 rounded-md">
-                        <p className="text-sm text-gray-400">Longest Duration</p>
-                        <p className="text-2xl font-bold">
-                          {statsWeeks.count > 0 ? `${formatNumber(statsWeeks.max || 0)} weeks` : 'N/A'}
-                        </p>
-                        <p className="text-xs text-gray-500">
-                          {statsDays.count > 0 ? `(${formatNumber(statsDays.max || 0)} days)` : ''}
-                        </p>
-                        {sectionComparisonData.length > 0 && (
-                          <p className="text-xs truncate text-gray-400 mt-1">
-                            {sectionComparisonData[sectionComparisonData.length-1]?.name || ''}
-                          </p>
-                        )}
-                      </div>
-                      
-                      <div className="bg-gray-800 p-4 rounded-md">
-                        <p className="text-sm text-gray-400">Sample Size</p>
-                        <p className="text-2xl font-bold">
-                          {statsWeeks.count} projects
-                        </p>
-                        <p className="text-xs text-gray-500">
-                          with {selectedSection} data
-                        </p>
-                      </div>
+                      <StatCard label="Mean Duration" value={weeks(stats.mean)} sub={daysLabel(stats.mean)} />
+                      <StatCard label="Median Duration" value={weeks(stats.median)} sub={daysLabel(stats.median)} />
+                      <StatCard label="Range Duration" value={weeks(stats.range)} sub={daysLabel(stats.range)} />
+                      <StatCard
+                        label="Skewness"
+                        value={formatNumber(stats.skewness, 2)}
+                        sub={stats.skewness > 0 ? 'Right-skewed' : stats.skewness < 0 ? 'Left-skewed' : 'Symmetric'}
+                      />
+                      <StatCard
+                        label="Standard Deviation"
+                        value={weeks(stats.standardDeviation)}
+                        sub={daysLabel(stats.standardDeviation)}
+                      />
+                      <StatCard label="Shortest Duration" value={weeks(stats.min)} sub={daysLabel(stats.min)} note={shortest.name} />
+                      <StatCard label="Longest Duration" value={weeks(stats.max)} sub={daysLabel(stats.max)} note={longest.name} />
+                      <StatCard label="Sample Size" value={`${stats.count} projects`} sub={`with ${selectedSection} data`} />
                     </div>
                   );
                 })()}
@@ -1228,19 +460,17 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
         {/* Revenue Analysis Tab */}
         {activeTab === 'cost-analysis' && (
           <div className="mt-4">
-            <h3 className="text-xl font-semibold mb-4">Duration vs Price Analysis</h3>
+            <h3 className="text-xl font-semibold mb-1">Duration vs Price Analysis</h3>
+            <p className="text-sm text-gray-400 mb-4">Completed website projects with a sale price.</p>
             {(() => {
-              // Prepare data for scatter plot - only include projects with valid price data and filter out internal projects
-              const scatterData = filterWebsiteProjectsOnly(projectDurations)
-                .filter(p => !isInternalProject(p.name))
-                .filter(p => p.type?.toLowerCase() !== 'internal')
-                .filter(p => typeof p.salePrice === 'number' && p.salePrice > 0)
-                .map(p => ({
+              const scatterData: ScatterRow[] = completedWebsiteProjects
+                .filter((p) => typeof p.salePrice === 'number' && p.salePrice > 0)
+                .map((p) => ({
                   name: p.name,
-                  duration: daysToWeeks(p.duration),
+                  weeks: Number(toWeeks(p.duration).toFixed(2)),
                   price: p.salePrice as number,
                   weeklyRevenue: p.weeklyRevenue || 0,
-                  type: p.type || 'Unknown'
+                  type: p.type || 'Unknown',
                 }));
 
               if (scatterData.length === 0) {
@@ -1251,41 +481,30 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
                 );
               }
 
-              // Custom tooltip for scatter plot
-              const ScatterTooltip: React.FC<any> = ({ active, payload }) => {
-                if (!active || !payload || !payload[0]) return null;
-                const data = payload[0].payload;
-                return (
-                  <div className="bg-gray-800 p-3 border border-gray-700 rounded-lg shadow-lg">
-                    <p className="text-gray-200 font-bold mb-1">{data.name}</p>
-                    <p className="text-gray-300 text-sm">Duration: <span className="text-indigo-400">{data.duration.toFixed(1)} weeks</span></p>
-                    <p className="text-gray-300 text-sm">Price: <span className="text-green-400">${data.price.toLocaleString()}</span></p>
-                    <p className="text-gray-300 text-sm">Weekly Revenue: <span className="text-yellow-400 font-semibold">${Math.round(data.weeklyRevenue).toLocaleString()}/week</span></p>
-                    <p className="text-gray-300 text-sm">Type: <span className="text-cyan-400">{data.type}</span></p>
-                  </div>
-                );
-              };
+              const weeklyRevenues = scatterData.filter((d) => d.weeklyRevenue > 0).map((d) => d.weeklyRevenue);
+              const revenueStats = calculateStatistics(weeklyRevenues);
+              const priceStats = calculateStatistics(scatterData.map((d) => d.price));
 
               return (
                 <>
                   <ResponsiveContainer width="100%" height={400}>
                     <ScatterChart margin={{ top: 20, right: 20, bottom: 60, left: 70 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#4A5568" />
-                      <XAxis 
-                        type="number" 
-                        dataKey="duration" 
-                        name="Duration" 
-                        unit=" weeks"
+                      <XAxis
+                        type="number"
+                        dataKey="weeks"
+                        name="Duration"
+                        unit=" wk"
                         stroke="#A0AEC0"
                         label={{ value: 'Duration (weeks)', position: 'insideBottom', offset: -10, fill: '#E2E8F0' }}
                       />
-                      <YAxis 
-                        type="number" 
-                        dataKey="price" 
-                        name="Price" 
-                        unit="$"
+                      <YAxis
+                        type="number"
+                        dataKey="price"
+                        name="Price"
                         stroke="#A0AEC0"
-                        label={{ value: 'Price ($)', angle: -90, position: 'left', offset: 0, fill: '#E2E8F0', style: { textAnchor: 'middle' } }}
+                        tickFormatter={(v: number) => `$${v.toLocaleString('en-US')}`}
+                        label={{ value: 'Price ($)', angle: -90, position: 'left', offset: 10, fill: '#E2E8F0', style: { textAnchor: 'middle' } }}
                       />
                       <ZAxis type="number" dataKey="weeklyRevenue" range={[50, 400]} name="Weekly Revenue" />
                       <Tooltip content={<ScatterTooltip />} />
@@ -1293,48 +512,29 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
                     </ScatterChart>
                   </ResponsiveContainer>
 
-                  {/* Revenue Analysis Statistics */}
                   <div className="mt-6 pt-6 border-t border-gray-700">
                     <h4 className="text-lg font-semibold mb-4">Revenue Statistics</h4>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                      {(() => {
-                        const weeklyRevenues = scatterData.filter(d => d.weeklyRevenue > 0).map(d => d.weeklyRevenue);
-                        const prices = scatterData.map(d => d.price);
-                        
-                        if (weeklyRevenues.length === 0) return null;
-                        
-                        const revenueStats = calculateStatistics(weeklyRevenues);
-                        const priceStats = calculateStatistics(prices);
-
-                        return (
-                          <>
-                            <div className="bg-gray-800 p-4 rounded-md">
-                              <p className="text-sm text-gray-400">Avg Weekly Revenue</p>
-                              <p className="text-2xl font-bold text-yellow-400">
-                                ${Math.round(revenueStats.mean).toLocaleString()}/week
-                              </p>
-                            </div>
-                            <div className="bg-gray-800 p-4 rounded-md">
-                              <p className="text-sm text-gray-400">Median Weekly Revenue</p>
-                              <p className="text-2xl font-bold text-yellow-400">
-                                ${Math.round(revenueStats.median).toLocaleString()}/week
-                              </p>
-                            </div>
-                            <div className="bg-gray-800 p-4 rounded-md">
-                              <p className="text-sm text-gray-400">Avg Project Price</p>
-                              <p className="text-2xl font-bold text-green-400">
-                                ${Math.round(priceStats.mean).toLocaleString()}
-                              </p>
-                            </div>
-                            <div className="bg-gray-800 p-4 rounded-md">
-                              <p className="text-sm text-gray-400">Median Project Price</p>
-                              <p className="text-2xl font-bold text-green-400">
-                                ${Math.round(priceStats.median).toLocaleString()}
-                              </p>
-                            </div>
-                          </>
-                        );
-                      })()}
+                      {weeklyRevenues.length > 0 && (
+                        <>
+                          <div className="bg-gray-800 p-4 rounded-md">
+                            <p className="text-sm text-gray-400">Avg Weekly Revenue</p>
+                            <p className="text-2xl font-bold text-yellow-400">{formatCurrency(revenueStats.mean)}/week</p>
+                          </div>
+                          <div className="bg-gray-800 p-4 rounded-md">
+                            <p className="text-sm text-gray-400">Median Weekly Revenue</p>
+                            <p className="text-2xl font-bold text-yellow-400">{formatCurrency(revenueStats.median)}/week</p>
+                          </div>
+                        </>
+                      )}
+                      <div className="bg-gray-800 p-4 rounded-md">
+                        <p className="text-sm text-gray-400">Avg Project Price</p>
+                        <p className="text-2xl font-bold text-green-400">{formatCurrency(priceStats.mean)}</p>
+                      </div>
+                      <div className="bg-gray-800 p-4 rounded-md">
+                        <p className="text-sm text-gray-400">Median Project Price</p>
+                        <p className="text-2xl font-bold text-green-400">{formatCurrency(priceStats.median)}</p>
+                      </div>
                     </div>
                   </div>
                 </>
@@ -1348,22 +548,18 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
           <div className="mt-4">
             <h3 className="text-xl font-semibold mb-4">Website Type Distribution</h3>
             {(() => {
-              // Count website types - filter out internal projects
-              const filteredProjects = filterWebsiteProjectsOnly(projectDurations).filter(p => !isInternalProject(p.name));
-              const typeCounts = filteredProjects
-                .reduce((acc, p) => {
-                  const type = p.type || 'Unknown';
-                  // Skip N/A, Unknown, and Internal types
-                  if (type !== 'N/A' && type !== 'Unknown' && type.toLowerCase() !== 'internal') {
-                    acc[type] = (acc[type] || 0) + 1;
-                  }
-                  return acc;
-                }, {} as Record<string, number>);
-
-              const pieData = Object.entries(typeCounts).map(([name, value]) => ({
-                name,
-                value
-              }));
+              const typeCounts: Record<string, number> = {};
+              for (const p of websiteProjects) {
+                if (isInternalProject(p.name)) continue;
+                const type = p.type || 'Unknown';
+                if (type === 'N/A' || type === 'Unknown' || type.toLowerCase() === 'internal') continue;
+                typeCounts[type] = (typeCounts[type] || 0) + 1;
+              }
+              const pieData = Object.entries(typeCounts)
+                .map(([name, value]) => ({ name, value }))
+                .sort((a, b) => b.value - a.value);
+              // Percentages of the projects shown in the chart (so they add up to 100%).
+              const total = pieData.reduce((sum, d) => sum + d.value, 0);
 
               if (pieData.length === 0) {
                 return (
@@ -1372,8 +568,6 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
                   </div>
                 );
               }
-
-              const COLORS = ['#818CF8', '#F59E0B', '#10B981', '#EF4444', '#8B5CF6'];
 
               return (
                 <>
@@ -1389,8 +583,8 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
                         fill="#8884d8"
                         dataKey="value"
                       >
-                        {pieData.map((_entry, index) => (
-                          <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                        {pieData.map((entry, index) => (
+                          <Cell key={entry.name} fill={PIE_COLORS[index % PIE_COLORS.length]} />
                         ))}
                       </Pie>
                       <Tooltip />
@@ -1398,23 +592,17 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
                     </PieChart>
                   </ResponsiveContainer>
 
-                  {/* Type breakdown table */}
                   <div className="mt-6 pt-6 border-t border-gray-700">
                     <h4 className="text-lg font-semibold mb-4">Type Breakdown</h4>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                       {pieData.map((item, index) => (
                         <div key={item.name} className="bg-gray-800 p-4 rounded-md">
                           <div className="flex items-center mb-2">
-                            <div 
-                              className="w-4 h-4 rounded mr-2" 
-                              style={{ backgroundColor: COLORS[index % COLORS.length] }}
-                            />
+                            <div className="w-4 h-4 rounded mr-2" style={{ backgroundColor: PIE_COLORS[index % PIE_COLORS.length] }} />
                             <p className="text-sm font-semibold text-gray-300">{item.name}</p>
                           </div>
                           <p className="text-3xl font-bold">{item.value}</p>
-                          <p className="text-xs text-gray-400">
-                            {((item.value / filteredProjects.length) * 100).toFixed(1)}% of total
-                          </p>
+                          <p className="text-xs text-gray-400">{((item.value / total) * 100).toFixed(1)}% of typed projects</p>
                         </div>
                       ))}
                     </div>
@@ -1428,30 +616,24 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
         {/* Pricing Efficiency Tab */}
         {activeTab === 'pricing-efficiency' && (
           <div className="mt-4">
-            <h3 className="text-xl font-semibold mb-4">Pricing Efficiency by Website Type</h3>
+            <h3 className="text-xl font-semibold mb-1">Pricing Efficiency by Website Type</h3>
+            <p className="text-sm text-gray-400 mb-4">
+              Completed website projects only - weekly revenue of an unfinished project isn&apos;t known yet.
+            </p>
             {(() => {
-              // Group projects by type and calculate average weekly revenue - filter out internal projects
-              const typeData = filterWebsiteProjectsOnly(projectDurations)
-                .filter(p => !isInternalProject(p.name))
-                .filter(p => p.type?.toLowerCase() !== 'internal')
-                .filter(p => p.type && p.type !== 'N/A' && p.type !== 'Unknown' && p.weeklyRevenue && p.weeklyRevenue > 0)
-                .reduce((acc, p) => {
-                  const type = p.type!;
-                  if (!acc[type]) {
-                    acc[type] = { total: 0, count: 0, projects: [] };
-                  }
-                  acc[type].total += p.weeklyRevenue!;
-                  acc[type].count += 1;
-                  acc[type].projects.push(p);
-                  return acc;
-                }, {} as Record<string, { total: number; count: number; projects: typeof projectDurations }>);
-
-              const efficiencyData = Object.entries(typeData).map(([type, data]) => ({
-                type,
-                avgWeeklyRevenue: data.total / data.count,
-                projectCount: data.count,
-                projects: data.projects
-              })).sort((a, b) => b.avgWeeklyRevenue - a.avgWeeklyRevenue);
+              const groups: Record<string, ProjectDuration[]> = {};
+              for (const p of completedWebsiteProjects) {
+                if (!p.type || p.type === 'N/A' || p.type === 'Unknown' || !p.weeklyRevenue || p.weeklyRevenue <= 0) continue;
+                (groups[p.type] ??= []).push(p);
+              }
+              const efficiencyData = Object.entries(groups)
+                .map(([type, projects]) => ({
+                  type,
+                  avgWeeklyRevenue: projects.reduce((sum, p) => sum + (p.weeklyRevenue || 0), 0) / projects.length,
+                  projectCount: projects.length,
+                  projects,
+                }))
+                .sort((a, b) => b.avgWeeklyRevenue - a.avgWeeklyRevenue);
 
               if (efficiencyData.length === 0) {
                 return (
@@ -1460,46 +642,38 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
                   </div>
                 );
               }
+              const highest = efficiencyData[0];
+              const lowest = efficiencyData[efficiencyData.length - 1];
 
               return (
                 <>
                   <ResponsiveContainer width="100%" height={400}>
-                    <BarChart
-                      data={efficiencyData}
-                      margin={{ top: 20, right: 30, left: 100, bottom: 80 }}
-                    >
+                    <BarChart data={efficiencyData} margin={{ top: 20, right: 30, left: 100, bottom: 80 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#4A5568" />
-                      <XAxis 
-                        dataKey="type" 
-                        stroke="#A0AEC0"
-                        angle={-45}
-                        textAnchor="end"
-                        height={100}
-                      />
+                      <XAxis dataKey="type" stroke="#A0AEC0" angle={-45} textAnchor="end" height={100} />
                       <YAxis
                         stroke="#A0AEC0"
                         domain={[0, (dataMax: number) => Math.ceil(dataMax * 1.1)]}
-                        tickFormatter={(value) => `$${Math.round(value)}`}
-                        label={{ 
-                          value: 'Avg Weekly Revenue ($)', 
-                          angle: -90, 
+                        tickFormatter={(value: number) => `$${Math.round(value).toLocaleString('en-US')}`}
+                        label={{
+                          value: 'Avg Weekly Revenue ($)',
+                          angle: -90,
                           position: 'left',
                           offset: 0,
                           fill: '#E2E8F0',
-                          style: { textAnchor: 'middle' }
+                          style: { textAnchor: 'middle' },
                         }}
                       />
                       <Tooltip
                         content={({ active, payload }) => {
                           if (!active || !payload || !payload[0]) return null;
-                          const data = payload[0].payload;
+                          const data = payload[0].payload as (typeof efficiencyData)[number];
                           return (
                             <div className="bg-gray-800 p-3 border border-gray-700 rounded-lg shadow-lg">
                               <p className="text-gray-200 font-bold mb-1">{data.type}</p>
                               <p className="text-gray-300 text-sm">
-                                Avg Weekly Revenue: <span className="text-yellow-400 font-semibold">
-                                  ${Math.round(data.avgWeeklyRevenue).toLocaleString()}/week
-                                </span>
+                                Avg Weekly Revenue:{' '}
+                                <span className="text-yellow-400 font-semibold">{formatCurrency(data.avgWeeklyRevenue)}/week</span>
                               </p>
                               <p className="text-gray-400 text-xs">{data.projectCount} projects</p>
                             </div>
@@ -1510,37 +684,30 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
                     </BarChart>
                   </ResponsiveContainer>
 
-                  {/* Detailed breakdown */}
                   <div className="mt-6 pt-6 border-t border-gray-700">
                     <h4 className="text-lg font-semibold mb-4">Efficiency Analysis</h4>
                     <div className="space-y-4">
-                      {efficiencyData.map(item => {
-                        const durations = item.projects.map(p => p.duration);
-                        const prices = item.projects.map(p => typeof p.salePrice === 'number' ? p.salePrice : 0).filter(p => p > 0);
-                        const durationStats = calculateStatistics(durations);
+                      {efficiencyData.map((item) => {
+                        const durationStats = calculateStatistics(item.projects.map((p) => p.duration));
+                        const prices = item.projects
+                          .map((p) => (typeof p.salePrice === 'number' ? p.salePrice : 0))
+                          .filter((p) => p > 0);
                         const priceStats = prices.length > 0 ? calculateStatistics(prices) : null;
-
                         return (
                           <div key={item.type} className="bg-gray-800 p-4 rounded-md">
                             <h5 className="text-lg font-semibold mb-3 text-cyan-400">{item.type}</h5>
                             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
                               <div>
                                 <p className="text-gray-400">Avg Weekly Revenue</p>
-                                <p className="text-xl font-bold text-yellow-400">
-                                  ${Math.round(item.avgWeeklyRevenue).toLocaleString()}
-                                </p>
+                                <p className="text-xl font-bold text-yellow-400">{formatCurrency(item.avgWeeklyRevenue)}</p>
                               </div>
                               <div>
                                 <p className="text-gray-400">Avg Duration</p>
-                                <p className="text-xl font-bold">
-                                  {formatNumber(daysToWeeks(durationStats.mean))}w
-                                </p>
+                                <p className="text-xl font-bold">{formatNumber(toWeeks(durationStats.mean))}w</p>
                               </div>
                               <div>
                                 <p className="text-gray-400">Avg Price</p>
-                                <p className="text-xl font-bold text-green-400">
-                                  {priceStats ? `$${Math.round(priceStats.mean).toLocaleString()}` : 'N/A'}
-                                </p>
+                                <p className="text-xl font-bold text-green-400">{priceStats ? formatCurrency(priceStats.mean) : 'N/A'}</p>
                               </div>
                               <div>
                                 <p className="text-gray-400">Projects</p>
@@ -1553,35 +720,27 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
                     </div>
                   </div>
 
-                  {/* Insights */}
-                  <div className="mt-6 pt-6 border-t border-gray-700">
-                    <h4 className="text-lg font-semibold mb-3">💡 Pricing Insights</h4>
-                    <div className="bg-indigo-900 bg-opacity-30 p-4 rounded-md space-y-2">
-                      {(() => {
-                        const highest = efficiencyData[0];
-                        const lowest = efficiencyData[efficiencyData.length - 1];
-                        if (!highest || !lowest) return null;
-                        
-                        return (
-                          <>
-                            <p className="text-gray-300">
-                              <span className="font-semibold text-green-400">Highest weekly revenue:</span> {highest.type}{' '}
-                              at ${Math.round(highest.avgWeeklyRevenue).toLocaleString()}/week
-                            </p>
-                            <p className="text-gray-300">
-                              <span className="font-semibold text-blue-400">Lowest weekly revenue:</span> {lowest.type}{' '}
-                              at ${Math.round(lowest.avgWeeklyRevenue).toLocaleString()}/week
-                            </p>
-                            {efficiencyData.length > 1 && (
-                              <p className="text-gray-300">
-                                <span className="font-semibold text-yellow-400">Revenue spread:</span> ${Math.round(highest.avgWeeklyRevenue - lowest.avgWeeklyRevenue).toLocaleString()}/week difference
-                              </p>
-                            )}
-                          </>
-                        );
-                      })()}
+                  {highest && lowest && (
+                    <div className="mt-6 pt-6 border-t border-gray-700">
+                      <h4 className="text-lg font-semibold mb-3">💡 Pricing Insights</h4>
+                      <div className="bg-indigo-900 bg-opacity-30 p-4 rounded-md space-y-2">
+                        <p className="text-gray-300">
+                          <span className="font-semibold text-green-400">Highest weekly revenue:</span> {highest.type} at{' '}
+                          {formatCurrency(highest.avgWeeklyRevenue)}/week
+                        </p>
+                        <p className="text-gray-300">
+                          <span className="font-semibold text-blue-400">Lowest weekly revenue:</span> {lowest.type} at{' '}
+                          {formatCurrency(lowest.avgWeeklyRevenue)}/week
+                        </p>
+                        {efficiencyData.length > 1 && (
+                          <p className="text-gray-300">
+                            <span className="font-semibold text-yellow-400">Revenue spread:</span>{' '}
+                            {formatCurrency(highest.avgWeeklyRevenue - lowest.avgWeeklyRevenue)}/week difference
+                          </p>
+                        )}
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </>
               );
             })()}
@@ -1591,10 +750,7 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
         {/* Monthly Timeline Tab */}
         {activeTab === 'monthly-timeline' && (
           <div className="mt-4">
-            <MonthlyTimelineView
-              projectDurations={projectDurations}
-              highlightedProjects={highlightedProjects}
-            />
+            <MonthlyTimelineView projectDurations={projectDurations} highlightedProjects={highlightedProjects} />
           </div>
         )}
 
@@ -1606,115 +762,74 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
               <p className="text-sm text-gray-400 mb-4">
                 Each row shows all phases for a project. Overlapping sections indicate simultaneous work.
               </p>
-              
-              {/* Legend */}
               <div className="flex flex-wrap gap-4 mb-6">
-                {REQUIRED_SECTIONS.map(section => (
+                {REQUIRED_SECTIONS.map((section) => (
                   <div key={section} className="flex items-center">
-                    <div 
-                      className="w-4 h-4 rounded-sm mr-2"
-                      style={{ backgroundColor: getSectionCategoryColor(section) }}
-                    />
+                    <div className="w-4 h-4 rounded-sm mr-2" style={{ backgroundColor: getSectionCategoryColor(section) }} />
                     <span className="text-sm text-gray-300">{section}</span>
                   </div>
                 ))}
               </div>
             </div>
 
-            {condensedViewLoading ? (
-              <div className="flex items-center justify-center py-12">
-                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-500"></div>
-                <span className="ml-3 text-gray-400">Loading project timelines...</span>
-              </div>
+            {tasksLoading ? (
+              loadingBlock('Loading project timelines...')
             ) : condensedViewData.length > 0 ? (
               <div className="space-y-3 overflow-visible">
                 {condensedViewData.map((project) => {
-                  // Calculate the date range for this project's timeline
-                  if (!project.overallStart || !project.overallEnd) return null;
-                  
                   const timelineStart = project.overallStart.getTime();
-                  const timelineEnd = project.overallEnd.getTime();
-                  const timelineRange = timelineEnd - timelineStart;
-                  
+                  const timelineRange = project.overallEnd.getTime() - timelineStart;
                   if (timelineRange <= 0) return null;
-                  
+                  const sectionHeight = 100 / Math.max(1, project.sections.length);
+
                   return (
-                    <div 
-                      key={project.projectName} 
-                      className="bg-gray-800 rounded-lg p-3 hover:bg-gray-750 transition-colors overflow-visible relative"
-                    >
-                      {/* Project name */}
+                    <div key={project.projectGid} className="bg-gray-800 rounded-lg p-3 transition-colors overflow-visible relative">
                       <div className="flex items-center justify-between mb-2">
-                        <span className="font-medium text-gray-200 truncate flex-1 mr-4">
-                          {project.projectName}
-                        </span>
-                        <span className="text-sm text-gray-400 whitespace-nowrap">
-                          {formatDurationInWeeks(project.totalDuration)}
-                        </span>
+                        <span className="font-medium text-gray-200 truncate flex-1 mr-4">{project.projectName}</span>
+                        <span className="text-sm text-gray-400 whitespace-nowrap">{formatDurationInWeeks(project.totalDuration)}</span>
                       </div>
-                      
-                      {/* Timeline bar container - overflow visible for tooltips */}
+
                       <div className="relative h-8 bg-gray-700 rounded">
-                        {/* Section bars - stacked with overlaps visible */}
                         {project.sections.map((section, sectionIndex) => {
-                          if (!section.startDate || !section.endDate) return null;
-                          
-                          const sectionStart = section.startDate.getTime();
-                          const sectionEnd = section.endDate.getTime();
-                          
-                          // Calculate position and width as percentage of timeline
-                          const leftPercent = ((sectionStart - timelineStart) / timelineRange) * 100;
-                          const widthPercent = ((sectionEnd - sectionStart) / timelineRange) * 100;
-                          
-                          // Stack sections vertically within the bar
-                          const sectionHeight = 100 / Math.max(1, project.sections.filter(s => s.startDate && s.endDate).length);
-                          const topPercent = sectionIndex * sectionHeight;
-                          
+                          const leftPercent = ((section.startDate.getTime() - timelineStart) / timelineRange) * 100;
+                          const widthPercent = ((section.endDate.getTime() - section.startDate.getTime()) / timelineRange) * 100;
                           return (
                             <div
-                              key={`${project.projectName}-${section.section}`}
+                              key={section.section}
                               className="absolute rounded-sm cursor-pointer transition-opacity hover:opacity-80 group/section"
                               style={{
                                 left: `${Math.max(0, leftPercent)}%`,
                                 width: `${Math.min(100 - leftPercent, Math.max(1, widthPercent))}%`,
-                                top: `${topPercent}%`,
+                                top: `${sectionIndex * sectionHeight}%`,
                                 height: `${sectionHeight}%`,
                                 backgroundColor: getSectionCategoryColor(section.section),
-                                minWidth: '4px'
+                                minWidth: '4px',
                               }}
                               title={`${section.section}: ${section.startDate.toLocaleDateString()} - ${section.endDate.toLocaleDateString()} (${Math.round(section.duration)} days)`}
                             >
-                              {/* Tooltip on hover - positioned above with pointer events */}
-                              <div 
+                              <div
                                 className="pointer-events-none absolute hidden group-hover/section:block z-50 border border-gray-600 rounded-lg p-3 shadow-xl whitespace-nowrap"
                                 style={{
                                   bottom: '100%',
                                   left: '50%',
                                   transform: 'translateX(-50%)',
                                   marginBottom: '8px',
-                                  backgroundColor: 'rgb(17, 24, 39)'
+                                  backgroundColor: 'rgb(17, 24, 39)',
                                 }}
                               >
                                 <p className="font-semibold text-sm" style={{ color: getSectionCategoryColor(section.section) }}>
                                   {section.section}
                                 </p>
-                                <p className="text-xs text-gray-300 mt-1">
-                                  Start: {section.startDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
-                                </p>
-                                <p className="text-xs text-gray-300">
-                                  End: {section.endDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
-                                </p>
-                                <p className="text-xs text-gray-400 mt-1">
-                                  Duration: {formatDurationInWeeks(section.duration)}
-                                </p>
-                                {/* Arrow pointer */}
-                                <div 
+                                <p className="text-xs text-gray-300 mt-1">Start: {formatShortDate(section.startDate.toISOString())}</p>
+                                <p className="text-xs text-gray-300">End: {formatShortDate(section.endDate.toISOString())}</p>
+                                <p className="text-xs text-gray-400 mt-1">Duration: {formatDurationInWeeks(section.duration)}</p>
+                                <div
                                   className="absolute w-0 h-0 left-1/2 -translate-x-1/2"
                                   style={{
                                     bottom: '-6px',
                                     borderLeft: '6px solid transparent',
                                     borderRight: '6px solid transparent',
-                                    borderTop: '6px solid #4b5563'
+                                    borderTop: '6px solid #4b5563',
                                   }}
                                 />
                               </div>
@@ -1722,8 +837,7 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
                           );
                         })}
                       </div>
-                      
-                      {/* Date labels */}
+
                       <div className="flex justify-between mt-1 text-xs text-gray-500">
                         <span>{project.overallStart.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</span>
                         <span>{project.overallEnd.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</span>
@@ -1738,66 +852,21 @@ const ComparisonTabs: React.FC<ComparisonTabsProps> = ({
               </div>
             )}
 
-            {/* Summary statistics */}
-            {condensedViewData.length > 0 && (
+            {!tasksLoading && condensedViewData.length > 0 && (
               <div className="mt-6 pt-6 border-t border-gray-700">
                 <h4 className="text-lg font-semibold mb-4">Timeline Statistics</h4>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                  <div className="bg-gray-800 p-4 rounded-md">
-                    <p className="text-sm text-gray-400">Projects</p>
-                    <p className="text-2xl font-bold">{condensedViewData.length}</p>
-                  </div>
-                  <div className="bg-gray-800 p-4 rounded-md">
-                    <p className="text-sm text-gray-400">Avg Duration</p>
-                    <p className="text-2xl font-bold">
-                      {formatDurationInWeeks(
-                        condensedViewData.reduce((sum, p) => sum + p.totalDuration, 0) / condensedViewData.length
-                      )}
-                    </p>
-                  </div>
-                  <div className="bg-gray-800 p-4 rounded-md">
-                    <p className="text-sm text-gray-400">With Overlaps</p>
-                    <p className="text-2xl font-bold">
-                      {condensedViewData.filter(p => {
-                        // Check if any sections overlap
-                        const sections = p.sections;
-                        for (let i = 0; i < sections.length; i++) {
-                          for (let j = i + 1; j < sections.length; j++) {
-                            const a = sections[i]!;
-                            const b = sections[j]!;
-                            if (a && b && a.startDate && a.endDate && b.startDate && b.endDate) {
-                              if (a.startDate < b.endDate && b.startDate < a.endDate) {
-                                return true;
-                              }
-                            }
-                          }
-                        }
-                        return false;
-                      }).length}
-                    </p>
-                  </div>
-                  <div className="bg-gray-800 p-4 rounded-md">
-                    <p className="text-sm text-gray-400">Sequential Only</p>
-                    <p className="text-2xl font-bold">
-                      {condensedViewData.filter(p => {
-                        // Check if all sections are sequential (no overlaps)
-                        const sections = p.sections;
-                        for (let i = 0; i < sections.length; i++) {
-                          for (let j = i + 1; j < sections.length; j++) {
-                            const a = sections[i]!;
-                            const b = sections[j]!;
-                            if (a && b && a.startDate && a.endDate && b.startDate && b.endDate) {
-                              if (a.startDate < b.endDate && b.startDate < a.endDate) {
-                                return false;
-                              }
-                            }
-                          }
-                        }
-                        return true;
-                      }).length}
-                    </p>
-                  </div>
-                </div>
+                {(() => {
+                  const overlapping = condensedViewData.filter(hasOverlappingSections).length;
+                  const avg = condensedViewData.reduce((sum, p) => sum + p.totalDuration, 0) / condensedViewData.length;
+                  return (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                      <StatCard label="Projects" value={String(condensedViewData.length)} />
+                      <StatCard label="Avg Duration" value={formatDurationInWeeks(avg)} />
+                      <StatCard label="With Overlaps" value={String(overlapping)} />
+                      <StatCard label="Sequential Only" value={String(condensedViewData.length - overlapping)} />
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>

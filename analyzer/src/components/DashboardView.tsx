@@ -22,14 +22,14 @@ const DashboardView: FC<DashboardViewProps> = ({ projectData }) => {
         { opacity: 1, y: 0, duration: 0.7, stagger: 0.12, ease: 'power3.out' }
       );
       
-      // Animate table rows for extra effect
-      const table = dashboardRef.current.querySelector('table');
-      if (table) {
-        const rows = table.querySelectorAll('tbody tr');
+      // Animate the first rows only: a fixed per-row stagger over a
+      // 600-task project kept the bottom of the table invisible for ~55s.
+      const rows = Array.from(dashboardRef.current.querySelectorAll('table tbody tr')).slice(0, 20);
+      if (rows.length) {
         gsap.fromTo(
           rows,
           { opacity: 0, y: 40 }, // start lower
-          { opacity: 1, y: 0, duration: 0.9, stagger: 0.09, ease: 'power3.out', delay: 0.25 }
+          { opacity: 1, y: 0, duration: 0.6, stagger: { amount: 0.6 }, ease: 'power3.out', delay: 0.25 }
         );
       }
     }
@@ -56,7 +56,7 @@ const DashboardView: FC<DashboardViewProps> = ({ projectData }) => {
           <p className="stat-value text-yellow-400 text-lg sm:text-xl md:text-2xl">{stats.pendingTasks}</p>
         </div>
         <div className="stat-card">
-          <h3 className="stat-title text-xs sm:text-sm">Total Time to Completion</h3>
+          <h3 className="stat-title text-xs sm:text-sm">First Task to Last Completion</h3>
           <p className="stat-value text-lg sm:text-xl md:text-2xl">{stats.totalCompletionTimeDays} days</p>
         </div>
       </div>

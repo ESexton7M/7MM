@@ -1,18 +1,54 @@
 import React, { useState, useMemo } from 'react';
 import type { ProjectDuration } from '../types';
+import { isInternalProject } from '../utils/projectFilter';
 
 interface MonthlyTimelineViewProps {
-  projectDurations: (ProjectDuration & { gid?: string })[];
+  projectDurations: ProjectDuration[];
   highlightedProjects: string[];
 }
 
+/** 'both' = started and completed within the selected period. */
+type PeriodStatus = 'started' | 'completed' | 'both';
+
 interface MonthlyProject {
+  key: string;
   name: string;
-  status: 'started' | 'completed';
+  status: PeriodStatus;
   date: Date;
+  completedDate?: Date;
   type?: string;
-  salePrice?: number | string;
+  price: number | null;
 }
+
+/** Numeric sale price, or null for "N/A"/missing/unparseable values. */
+function priceValue(salePrice: number | string | undefined): number | null {
+  if (typeof salePrice === 'number') return Number.isFinite(salePrice) ? salePrice : null;
+  if (typeof salePrice === 'string') {
+    const n = parseFloat(salePrice.replace(/[$,]/g, ''));
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+// Helper to get quarter from month (0-3)
+const getQuarter = (month: number): number => Math.floor(month / 3);
+
+// Helper to get quarter name
+const getQuarterName = (quarter: number): string => {
+  const quarters = ['Q1', 'Q2', 'Q3', 'Q4'];
+  return quarters[quarter] || 'Q1';
+};
+
+// Helper to get months in a quarter
+const getQuarterMonths = (quarter: number): number[] => {
+  return [quarter * 3, quarter * 3 + 1, quarter * 3 + 2];
+};
+
+const STATUS_STYLES: Record<PeriodStatus, { dot: string; badge: string; label: string }> = {
+  started: { dot: 'bg-blue-500', badge: 'bg-blue-500 bg-opacity-20 text-blue-300 border border-blue-500', label: 'Started' },
+  completed: { dot: 'bg-green-500', badge: 'bg-green-500 bg-opacity-20 text-green-300 border border-green-500', label: 'Completed' },
+  both: { dot: 'bg-teal-400', badge: 'bg-teal-500 bg-opacity-20 text-teal-200 border border-teal-400', label: 'Started & Completed' },
+};
 
 type ViewMode = 'monthly' | 'quarterly';
 
@@ -25,30 +61,6 @@ const MonthlyTimelineView: React.FC<MonthlyTimelineViewProps> = ({
   const [selectedMonth, setSelectedMonth] = useState<number>(now.getMonth());
   const [selectedYear, setSelectedYear] = useState<number>(now.getFullYear());
   const [viewMode, setViewMode] = useState<ViewMode>('monthly');
-
-  // Helper function to filter out internal/7MM projects
-  const isInternalProject = (projectName: string): boolean => {
-    const lowerName = projectName.toLowerCase();
-    return lowerName.includes('7mm') || 
-           lowerName.includes('7 mountains') ||
-           lowerName.includes('7 mountain') ||
-           lowerName.includes('7mc') ||
-           /^7\s*m+/.test(lowerName);
-  };
-
-  // Helper to get quarter from month (0-3)
-  const getQuarter = (month: number): number => Math.floor(month / 3);
-  
-  // Helper to get quarter name
-  const getQuarterName = (quarter: number): string => {
-    const quarters = ['Q1', 'Q2', 'Q3', 'Q4'];
-    return quarters[quarter] || 'Q1';
-  };
-  
-  // Helper to get months in a quarter
-  const getQuarterMonths = (quarter: number): number[] => {
-    return [quarter * 3, quarter * 3 + 1, quarter * 3 + 2];
-  };
 
   // Generate list of available months based on project data
   const availableMonths = useMemo(() => {
@@ -125,116 +137,51 @@ const MonthlyTimelineView: React.FC<MonthlyTimelineViewProps> = ({
   // Get projects for selected period (month or quarter)
   const periodProjects = useMemo(() => {
     const projects: MonthlyProject[] = [];
-    
+    const quarterMonths = getQuarterMonths(getQuarter(selectedMonth));
+    const inPeriod = (date: Date | null): boolean =>
+      date !== null &&
+      date.getFullYear() === selectedYear &&
+      (viewMode === 'monthly' ? date.getMonth() === selectedMonth : quarterMonths.includes(date.getMonth()));
+
     projectDurations.forEach(project => {
       if (isInternalProject(project.name)) return;
-      
+
       const createdDate = project.created ? new Date(project.created) : null;
       const completedDate = project.completed ? new Date(project.completed) : null;
-      
-      if (viewMode === 'monthly') {
-        // Check if started in this month
-        if (createdDate) {
-          if (createdDate.getMonth() === selectedMonth && 
-              createdDate.getFullYear() === selectedYear) {
-            projects.push({
-              name: project.name,
-              status: 'started',
-              date: createdDate,
-              type: project.type,
-              salePrice: project.salePrice
-            });
-          }
-        }
-        
-        // Check if completed in this month (and not started in same month)
-        if (completedDate) {
-          const startedInSameMonth = createdDate && 
-            createdDate.getMonth() === completedDate.getMonth() &&
-            createdDate.getFullYear() === completedDate.getFullYear();
-          
-          if (completedDate.getMonth() === selectedMonth && 
-              completedDate.getFullYear() === selectedYear &&
-              !startedInSameMonth) {
-            projects.push({
-              name: project.name,
-              status: 'completed',
-              date: completedDate,
-              type: project.type,
-              salePrice: project.salePrice
-            });
-          }
-        }
-      } else {
-        // Quarterly view
-        const currentQuarter = getQuarter(selectedMonth);
-        const quarterMonths = getQuarterMonths(currentQuarter);
-        
-        // Check if started in this quarter
-        if (createdDate) {
-          if (quarterMonths.includes(createdDate.getMonth()) && 
-              createdDate.getFullYear() === selectedYear) {
-            projects.push({
-              name: project.name,
-              status: 'started',
-              date: createdDate,
-              type: project.type,
-              salePrice: project.salePrice
-            });
-          }
-        }
-        
-        // Check if completed in this quarter (and not started in same quarter)
-        if (completedDate) {
-          const startedInSameQuarter = createdDate && 
-            quarterMonths.includes(createdDate.getMonth()) &&
-            quarterMonths.includes(completedDate.getMonth()) &&
-            createdDate.getFullYear() === completedDate.getFullYear();
-          
-          if (quarterMonths.includes(completedDate.getMonth()) && 
-              completedDate.getFullYear() === selectedYear &&
-              !startedInSameQuarter) {
-            projects.push({
-              name: project.name,
-              status: 'completed',
-              date: completedDate,
-              type: project.type,
-              salePrice: project.salePrice
-            });
-          }
-        }
-      }
+      const started = inPeriod(createdDate);
+      const completed = inPeriod(completedDate);
+      if (!started && !completed) return;
+
+      // A project that starts and finishes in the same period is ONE row but
+      // counts toward both totals (previously its completion was dropped).
+      const status: PeriodStatus = started && completed ? 'both' : started ? 'started' : 'completed';
+      const date = started ? createdDate : completedDate;
+      if (!date) return;
+      projects.push({
+        key: `${project.gid || project.name}-${status}`,
+        name: project.name,
+        status,
+        date,
+        completedDate: completed && completedDate ? completedDate : undefined,
+        type: project.type,
+        price: priceValue(project.salePrice),
+      });
     });
-    
+
     // Sort by date within the period
     return projects.sort((a, b) => a.date.getTime() - b.date.getTime());
   }, [projectDurations, selectedMonth, selectedYear, viewMode]);
 
-  // Count projects by status
-  const statusCounts = useMemo(() => {
-    const started = periodProjects.filter(p => p.status === 'started').length;
-    const completed = periodProjects.filter(p => p.status === 'completed').length;
-    return { started, completed };
-  }, [periodProjects]);
-
-  // Calculate revenue totals
-  const revenueTotals = useMemo(() => {
-    const startedProjects = periodProjects.filter(p => p.status === 'started');
-    const completedProjects = periodProjects.filter(p => p.status === 'completed');
-    
-    const calculateRevenue = (projects: MonthlyProject[]) => {
-      return projects.reduce((sum, project) => {
-        if (!project.salePrice) return sum;
-        const price = typeof project.salePrice === 'string' 
-          ? parseFloat(project.salePrice.replace(/[$,]/g, ''))
-          : project.salePrice;
-        return sum + (isNaN(price) ? 0 : price);
-      }, 0);
-    };
-    
+  // Count projects + revenue by status ('both' counts toward both)
+  const { statusCounts, revenueTotals } = useMemo(() => {
+    const isStarted = (p: MonthlyProject) => p.status !== 'completed';
+    const isCompleted = (p: MonthlyProject) => p.status !== 'started';
+    const sum = (list: MonthlyProject[]) => list.reduce((total, p) => total + (p.price ?? 0), 0);
+    const started = periodProjects.filter(isStarted);
+    const completed = periodProjects.filter(isCompleted);
     return {
-      started: calculateRevenue(startedProjects),
-      completed: calculateRevenue(completedProjects)
+      statusCounts: { started: started.length, completed: completed.length },
+      revenueTotals: { started: sum(started), completed: sum(completed) },
     };
   }, [periodProjects]);
 
@@ -421,6 +368,10 @@ const MonthlyTimelineView: React.FC<MonthlyTimelineViewProps> = ({
           <div className="w-4 h-4 bg-green-500 rounded"></div>
           <span className="text-sm">Projects Completed</span>
         </div>
+        <div className="flex items-center gap-2">
+          <div className="w-4 h-4 bg-teal-400 rounded"></div>
+          <span className="text-sm">Started &amp; Completed</span>
+        </div>
       </div>
 
       {/* Project list */}
@@ -432,27 +383,24 @@ const MonthlyTimelineView: React.FC<MonthlyTimelineViewProps> = ({
         </div>
       ) : (
         <div className="space-y-3">
-          {periodProjects.map((project, idx) => {
+          {periodProjects.map((project) => {
+            const style = STATUS_STYLES[project.status];
             const isHighlighted = highlightedProjects.some(h => 
               project.name.toLowerCase().includes(h.toLowerCase())
             );
             
             return (
               <div
-                key={idx}
+                key={project.key}
                 className={`flex items-center gap-4 p-4 rounded-lg transition-all ${
                   isHighlighted 
                     ? 'bg-indigo-900 bg-opacity-40 border border-indigo-500 shadow-lg' 
-                    : 'bg-gray-800 hover:bg-gray-750'
+                    : 'bg-gray-800 hover:bg-gray-700'
                 }`}
               >
                 {/* Status indicator */}
                 <div className="flex-shrink-0">
-                  <div 
-                    className={`w-3 h-3 rounded-full ${
-                      project.status === 'started' ? 'bg-blue-500' : 'bg-green-500'
-                    }`}
-                  />
+                  <div className={`w-3 h-3 rounded-full ${style.dot}`} />
                 </div>
 
                 {/* Project info */}
@@ -468,13 +416,11 @@ const MonthlyTimelineView: React.FC<MonthlyTimelineViewProps> = ({
                         Type: {project.type}
                       </p>
                     )}
-                    {project.salePrice && (
+                    {project.price !== null && (
                       <>
                         {project.type && <span className="text-xs text-gray-600">•</span>}
                         <p className="text-xs text-emerald-400 font-semibold">
-                          ${typeof project.salePrice === 'string' 
-                            ? parseFloat(project.salePrice.replace(/[$,]/g, '')).toLocaleString()
-                            : project.salePrice.toLocaleString()}
+                          ${project.price.toLocaleString()}
                         </p>
                       </>
                     )}
@@ -483,22 +429,18 @@ const MonthlyTimelineView: React.FC<MonthlyTimelineViewProps> = ({
 
                 {/* Status badge */}
                 <div className="flex-shrink-0">
-                  <span className={`px-3 py-1 rounded-full text-xs font-semibold ${
-                    project.status === 'started'
-                      ? 'bg-blue-500 bg-opacity-20 text-blue-300 border border-blue-500'
-                      : 'bg-green-500 bg-opacity-20 text-green-300 border border-green-500'
-                  }`}>
-                    {project.status === 'started' ? 'Started' : 'Completed'}
+                  <span className={`px-3 py-1 rounded-full text-xs font-semibold ${style.badge}`}>
+                    {style.label}
                   </span>
                 </div>
 
                 {/* Date */}
                 <div className="flex-shrink-0 text-right">
                   <p className="text-sm text-gray-400">
-                    {project.date.toLocaleDateString('en-US', { 
-                      month: 'short', 
-                      day: 'numeric' 
-                    })}
+                    {project.date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+                    {project.status === 'both' && project.completedDate && (
+                      <> – {project.completedDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</>
+                    )}
                   </p>
                 </div>
               </div>

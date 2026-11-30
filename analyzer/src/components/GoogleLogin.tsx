@@ -1,30 +1,30 @@
 import { GoogleLogin as GoogleLoginButton } from '@react-oauth/google';
+import type { FC } from 'react';
 import { useState } from 'react';
 
 interface GoogleLoginProps {
-  onSuccess?: (credentialResponse: any) => void;
-  onError?: () => void;
+  onCredential: (credential: string) => void;
+  error?: string;
 }
 
-export const GoogleLogin: React.FC<GoogleLoginProps> = ({ onSuccess, onError }) => {
-  const [error, setError] = useState<string | null>(null);
+export const GoogleLogin: FC<GoogleLoginProps> = ({ onCredential, error }) => {
+  const [buttonError, setButtonError] = useState<string | null>(null);
+  const message = error || buttonError;
 
   return (
     <div className="flex flex-col items-center justify-center gap-4">
       <GoogleLoginButton
-        onSuccess={credentialResponse => {
-          setError(null);
-          onSuccess?.(credentialResponse);
+        onSuccess={(response) => {
+          setButtonError(null);
+          if (response.credential) onCredential(response.credential);
+          else setButtonError('Google did not return a credential. Please try again.');
         }}
-        onError={() => {
-          setError('Login Failed');
-          onError?.();
-        }}
+        onError={() => setButtonError('Google sign-in failed. Please try again.')}
         useOneTap
       />
-      {error && (
-        <div className="text-red-500 text-sm">
-          {error}
+      {message && (
+        <div className="text-red-400 text-sm text-center" role="alert">
+          {message}
         </div>
       )}
     </div>

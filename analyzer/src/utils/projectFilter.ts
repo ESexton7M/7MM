@@ -1,54 +1,41 @@
-import { projectSkipList } from '../config/projectSkipList';
+import projectSkipList from '../config/projectSkipList.json';
+import type { ProjectDuration } from '../types';
 
 /**
- * List of project groups to exclude
+ * Project name filters shared by the dashboard views.
+ *
+ * The skip list lives in config/projectSkipList.json and is read by both
+ * this file and the server (server/heuristics.js), so the two can no longer
+ * drift apart. Matching is case- and whitespace-insensitive.
  */
-const excludedProjectGroups = [
-  "Video and Photo Projects"
-];
 
-/**
- * Filters out projects that should be skipped based on the configured skip list
- * @param projects Array of projects with name property
- * @returns Filtered array of projects with skip list items removed
- */
-export function filterSkippedProjects<T extends { name: string }>(projects: T[]): T[] {
-  return projects.filter(project => {
-    // Skip projects that match names in the skip list
-    return !projectSkipList.some(skipName => 
-      // Case-insensitive comparison
-      project.name.toLowerCase() === skipName.toLowerCase()
-    );
-  });
-}
+const normalize = (name: string) => name.trim().replace(/\s+/g, ' ').toLowerCase();
+const skipSet = new Set((projectSkipList as string[]).map(normalize));
 
-/**
- * Filters out projects based on their project group membership
- * @param projects Array of projects with potential projects array
- * @returns Filtered array excluding projects in excluded groups
- */
-export function filterProjectsByGroup<T extends { projects?: Array<{ gid: string; name: string }> }>(projects: T[]): T[] {
-  return projects.filter(project => {
-    if (!project.projects || project.projects.length === 0) {
-      return true; // Keep projects with no group membership
-    }
-    
-    // Check if any of the project's groups are in the excluded list
-    return !project.projects.some(projectGroup => 
-      excludedProjectGroups.some(excludedGroup => 
-        projectGroup.name.toLowerCase() === excludedGroup.toLowerCase()
-      )
-    );
-  });
-}
-
-/**
- * Check if a single project should be skipped
- * @param projectName The name of the project to check
- * @returns True if the project should be skipped, false otherwise
- */
 export function shouldSkipProject(projectName: string): boolean {
-  return projectSkipList.some(skipName => 
-    projectName.toLowerCase() === skipName.toLowerCase()
+  return skipSet.has(normalize(projectName));
+}
+
+/** Removes projects on the configured skip list. */
+export function filterSkippedProjects<T extends { name: string }>(projects: T[]): T[] {
+  return projects.filter((project) => !shouldSkipProject(project.name));
+}
+
+/** Internal 7 Mountains projects (excluded from client-facing comparisons). */
+export function isInternalProject(projectName: string): boolean {
+  const lowerName = projectName.toLowerCase();
+  return (
+    lowerName.includes('7mm') ||
+    lowerName.includes('7 mountain') ||
+    lowerName.includes('7mc') ||
+    /^7\s*m+/.test(lowerName)
   );
+}
+
+const NON_WEBSITE_TYPES = ['video', 'photography', 'n/a', 'logo', 'branding'];
+
+/** True unless the project's Type marks it as a non-website engagement. */
+export function isWebsiteProject(project: Pick<ProjectDuration, 'type'>): boolean {
+  const type = (project.type || '').toLowerCase();
+  return !NON_WEBSITE_TYPES.some((excluded) => type.includes(excluded));
 }

@@ -6,12 +6,20 @@
 export interface CustomFieldValue {
   gid: string;
   name?: string;
-  display_value?: string;
-  text_value?: string;
-  number_value?: number;
+  display_value?: string | null;
+  text_value?: string | null;
+  number_value?: number | null;
 }
 
-// Asana Task entity
+// Asana project as stored in the server cache (/api/cache/projects)
+export interface Project {
+  gid: string;
+  name: string;
+  archived?: boolean;
+  custom_fields?: CustomFieldValue[];
+}
+
+// Asana Task entity as stored in the server cache
 export interface Task {
   gid: string;
   name: string;
@@ -19,8 +27,8 @@ export interface Task {
   due_on?: string | null;
   completed: boolean;
   completed_at?: string | null;
-  section?: string;
-  custom_fields?: CustomFieldValue[];
+  /** Name of the Asana section the task is in (populated by the server). */
+  section?: string | null;
   projects?: Array<{ gid: string; name: string }>;
   start_at?: string | null;
   start_on?: string | null;
@@ -52,50 +60,49 @@ export interface DailyTaskData {
   completed?: number;
 }
 
-// Project duration data for cross-project analytics
+// Project duration data for cross-project analytics (/api/cache/analyzed)
 export interface ProjectDuration {
   name: string;
-  gid?: string; // Project GID for matching with preloaded tasks
+  gid?: string;
   duration: number;
   created: string;
   completed: string;
   /** True when no launch task was found; duration is "days since start". */
   inProgress?: boolean;
-  highlighted?: boolean;
   type?: string;
   salePrice?: number | string;
   weeklyRevenue?: number;
   ecommerce?: string;
 }
 
-// Section analytics data
-export interface SectionDuration {
-  section: string;
-  avgDuration: number;
+// Server cache status (/api/cache/status)
+export interface CacheStatus {
+  hasData: boolean;
+  lastUpdated: string | null;
+  lastRefresh?: string | null;
+  nextRefreshAt?: string | null;
+  projectCount: number;
+  expiresIn: string | null;
+  isStale?: boolean;
+  isExpired: boolean;
+  refreshInProgress?: boolean;
+  refreshStartedAt?: string | null;
+  refreshError?: string | null;
+  hasToken?: boolean;
 }
 
-// Section completion span data
-export interface SectionCompletionSpan {
-  section: string;
-  span: number;
+// Signed-in user / session (/api/auth/session)
+export interface SessionUser {
+  email: string;
+  name?: string;
+  picture?: string | null;
 }
 
-// Precomputed section data for a project
-export interface ProjectSectionData {
-  projectName: string;
-  projectGid: string;
-  sectionDuration: number;
-  completed: string;
-  assignedDate?: string;
-}
-
-// Map of section name -> project name -> section data
-export type PrecomputedSectionData = Record<string, Record<string, ProjectSectionData>>;
-
-// Date range filter
-export interface DateRangeFilter {
-  start: string;
-  end: string;
+export interface Session {
+  authRequired: boolean;
+  authenticated: boolean;
+  user: SessionUser | null;
+  googleClientId: string | null;
 }
 
 // Component props
@@ -104,21 +111,9 @@ export interface ErrorDisplayProps {
 }
 
 export interface LoadingSpinnerProps {
-  size?: string;
-  color?: string;
+  size?: 'sm' | 'md' | 'lg';
 }
 
 export interface DashboardViewProps {
   projectData: ProjectData | null;
-}
-
-export interface ProjectDurationChartProps {
-  durations: ProjectDuration[];
-  highlightedProjects: string[];
-}
-
-// Environment configuration
-export interface EnvConfig {
-  ASANA_TOKEN: string | undefined;
-  API_BASE_URL: string;
 }

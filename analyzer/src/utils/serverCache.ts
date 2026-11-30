@@ -1,218 +1,164 @@
 /**
- * Server-side caching mechanism for Asana API data
- * This reduces API calls by storing data on the server
- * and allows sharing cached data across all users
+ * Client for the dashboard server's API (/api/auth/*, /api/cache/*).
+ *
+ * The server is the only thing that talks to Asana; the browser just reads
+ * the cache. Project task lists are memoized per page load so switching tabs
+ * doesn't re-download every project's tasks.
  */
 
-import type { Task } from '../types';
-
-interface CacheStatus {
-  hasData: boolean;
-  lastUpdated: string | null;
-  projectCount: number;
-  expiresIn: string | null;
-  isPersisted: boolean;
-  isExpired: boolean;
-  lastRefresh?: string | null;
-}
+import type { CacheStatus, Project, ProjectDuration, Session, SessionUser, Task } from '../types';
 
 // API base URL - defaults to same origin, can be overridden via environment
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
-/**
- * Check if the server cache is valid
- */
-export async function isCacheValid(): Promise<boolean> {
-  try {
-    const response = await fetch(`${API_BASE}/api/cache/status`);
-    if (!response.ok) return false;
-    
-    const status: CacheStatus = await response.json();
-    return status.hasData && !status.isExpired;
-  } catch (error) {
-    console.warn('Failed to check cache validity:', error);
-    return false;
+export class UnauthorizedError extends Error {
+  constructor() {
+    super('Your session has expired. Please sign in again.');
+    this.name = 'UnauthorizedError';
   }
 }
 
-/**
- * Clear expired cache on the server
- */
-export async function clearExpiredCache(): Promise<void> {
-  try {
-    const response = await fetch(`${API_BASE}/api/cache/status`);
-    if (!response.ok) return;
-    
-    const status: CacheStatus = await response.json();
-    if (status.isExpired) {
-      await fetch(`${API_BASE}/api/cache/clear`, { method: 'DELETE' });
+let onUnauthorized: (() => void) | null = null;
+
+/** Called whenever the server rejects a request because the session is missing/expired. */
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorized = handler;
+}
+
+async function readError(response: Response): Promise<string> {
+  const body = await response.json().catch(() => null) as { error?: string } | null;
+  return body?.error || `${response.status} ${response.statusText}`.trim();
+}
+
+/** fetch() wrapper: same-origin cookies, 401 handling. Returns null on 404. */
+async function apiFetch(path: string, init?: RequestInit): Promise<Response | null> {
+  const response = await fetch(`${API_BASE}${path}`, { credentials: 'same-origin', ...init });
+  if (response.status === 401) {
+    const message = await readError(response);
+    if (message === 'authentication required') {
+      onUnauthorized?.();
+      throw new UnauthorizedError();
     }
-  } catch (error) {
-    console.warn('Failed to clear expired cache:', error);
+    throw new Error(message);
   }
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await readError(response));
+  return response;
 }
 
-/**
- * Store projects in the server cache
- */
-export async function cacheProjects(projects: Task[]): Promise<void> {
-  try {
-    const response = await fetch(`${API_BASE}/api/cache/projects`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(projects),
-    });
-    
-    if (!response.ok) {
-      throw new Error(`Failed to cache projects: ${response.statusText}`);
-    }
-    
-  } catch (error) {
-    console.warn('Failed to cache projects on server:', error);
-  }
+async function getJson<T>(path: string): Promise<T | null> {
+  const response = await apiFetch(path);
+  return response ? ((await response.json()) as T) : null;
 }
 
-/**
- * Get projects from server cache
- */
-export async function getCachedProjects(): Promise<Task[]> {
-  try {
-    const response = await fetch(`${API_BASE}/api/cache/projects`);
-    if (!response.ok) return [];
-    
-    const projects = await response.json();
-    return projects;
-  } catch (error) {
-    console.warn('Failed to get cached projects from server:', error);
-    return [];
-  }
+// ---------- auth ----------
+
+export async function getSession(): Promise<Session> {
+  const session = await getJson<Session>('/api/auth/session');
+  // Older servers have no auth endpoints: treat as "auth not enforced".
+  return session ?? { authRequired: false, authenticated: true, user: null, googleClientId: null };
 }
 
-/**
- * Store project tasks in the server cache
- */
-export async function cacheProjectTasks(projectId: string, tasks: Task[]): Promise<void> {
-  try {
-    const response = await fetch(`${API_BASE}/api/cache/project/${projectId}/tasks`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(tasks),
-    });
-    
-    if (!response.ok) {
-      throw new Error(`Failed to cache project tasks: ${response.statusText}`);
-    }
-    
-  } catch (error) {
-    console.warn(`Failed to cache tasks for project ${projectId}:`, error);
-  }
+export async function signInWithGoogle(credential: string): Promise<SessionUser> {
+  const response = await fetch(`${API_BASE}/api/auth/google`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ credential }),
+  });
+  if (!response.ok) throw new Error(await readError(response));
+  const body = (await response.json()) as { user: SessionUser };
+  return body.user;
 }
 
-/**
- * Get project tasks from server cache
- */
-export async function getCachedProjectTasks(projectId: string): Promise<Task[] | null> {
-  try {
-    const response = await fetch(`${API_BASE}/api/cache/project/${projectId}/tasks`);
-    if (!response.ok) {
-      return null;
-    }
-    
-    const tasks = await response.json();
-    return tasks;
-  } catch (error) {
-    console.warn(`Failed to get cached tasks for project ${projectId}:`, error);
-    return null;
-  }
+export async function signOut(): Promise<void> {
+  await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', credentials: 'same-origin' });
 }
 
-/**
- * Store analyzed project data on the server
- */
-export async function cacheAnalyzedData(projectDurations: any[]): Promise<void> {
-  try {
-    const response = await fetch(`${API_BASE}/api/cache/analyzed`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(projectDurations),
-    });
-    
-    if (!response.ok) {
-      throw new Error(`Failed to cache analyzed data: ${response.statusText}`);
-    }
-    
-  } catch (error) {
-    console.warn('Failed to cache analyzed data on server:', error);
-  }
-}
+// ---------- cache reads ----------
 
-/**
- * Get analyzed project data from server cache
- */
-export async function getCachedAnalyzedData(): Promise<any[] | null> {
-  try {
-    const response = await fetch(`${API_BASE}/api/cache/analyzed`);
-    if (!response.ok) return null;
-    
-    const analyzedData = await response.json();
-    return analyzedData;
-  } catch (error) {
-    console.warn('Failed to get cached analyzed data from server:', error);
-    return null;
-  }
-}
+const EMPTY_STATUS: CacheStatus = {
+  hasData: false,
+  lastUpdated: null,
+  projectCount: 0,
+  expiresIn: null,
+  isExpired: false,
+};
 
-/**
- * Clear the entire server cache
- */
-export async function clearCache(): Promise<void> {
-  try {
-    const response = await fetch(`${API_BASE}/api/cache/clear`, {
-      method: 'DELETE',
-    });
-    
-    if (!response.ok) {
-      throw new Error(`Failed to clear cache: ${response.statusText}`);
-    }
-    
-  } catch (error) {
-    console.warn('Failed to clear server cache:', error);
-  }
-}
-
-/**
- * Get cache status information from server
- */
 export async function getCacheStatus(): Promise<CacheStatus> {
-  try {
-    const response = await fetch(`${API_BASE}/api/cache/status`);
-    if (!response.ok) {
-      return {
-        hasData: false,
-        lastUpdated: null,
-        projectCount: 0,
-        expiresIn: null,
-        isPersisted: false,
-        isExpired: false,
-      };
-    }
-    
-    return await response.json();
-  } catch (error) {
-    console.warn('Failed to get cache status from server:', error);
-    return {
-      hasData: false,
-      lastUpdated: null,
-      projectCount: 0,
-      expiresIn: null,
-      isPersisted: false,
-      isExpired: false,
-    };
+  return (await getJson<CacheStatus>('/api/cache/status')) ?? EMPTY_STATUS;
+}
+
+/** Cached project list, or null when the server has no cache yet. */
+export function getCachedProjects(): Promise<Project[] | null> {
+  return getJson<Project[]>('/api/cache/projects');
+}
+
+/** Server-computed duration analysis, or null when not available. */
+export function getCachedAnalyzedData(): Promise<ProjectDuration[] | null> {
+  return getJson<ProjectDuration[]>('/api/cache/analyzed');
+}
+
+const taskMemo = new Map<string, Promise<Task[] | null>>();
+
+/** Cached tasks for one project (memoized until clearTaskMemo()). */
+export function getCachedProjectTasks(projectId: string): Promise<Task[] | null> {
+  let pending = taskMemo.get(projectId);
+  if (!pending) {
+    pending = getJson<Task[]>(`/api/cache/project/${encodeURIComponent(projectId)}/tasks`);
+    // Don't memoize failures - let the next call retry.
+    pending.catch(() => taskMemo.delete(projectId));
+    taskMemo.set(projectId, pending);
   }
+  return pending;
+}
+
+/** Forget memoized task lists (after a refresh / reload). */
+export function clearTaskMemo(): void {
+  taskMemo.clear();
+}
+
+/**
+ * Load tasks for many projects with bounded parallelism. Projects whose
+ * tasks can't be loaded are left out of the result.
+ */
+export async function loadTasksForProjects(
+  projectGids: string[],
+  concurrency = 6
+): Promise<Record<string, Task[]>> {
+  const result: Record<string, Task[]> = {};
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < projectGids.length) {
+      const gid = projectGids[cursor++];
+      if (!gid) continue;
+      try {
+        const tasks = await getCachedProjectTasks(gid);
+        if (tasks && tasks.length) result[gid] = tasks;
+      } catch (err) {
+        if (err instanceof UnauthorizedError) throw err;
+        console.warn(`Failed to load cached tasks for project ${gid}:`, err);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, projectGids.length) }, worker));
+  return result;
+}
+
+// ---------- refresh ----------
+
+/** Ask the server to pull fresh data from Asana. */
+export async function startServerRefresh(): Promise<'started' | 'already-running'> {
+  const response = await fetch(`${API_BASE}/api/cache/refresh`, { method: 'POST', credentials: 'same-origin' });
+  if (response.status === 202) return 'started';
+  if (response.status === 409) return 'already-running';
+  const message = await readError(response);
+  if (response.status === 401) {
+    if (message === 'authentication required') {
+      onUnauthorized?.();
+      throw new UnauthorizedError();
+    }
+    throw new Error('The server requires REFRESH_SECRET for refreshes. Sign-in (GOOGLE_CLIENT_ID) lets signed-in users refresh from the dashboard.');
+  }
+  throw new Error(message || `Refresh request failed (${response.status})`);
 }

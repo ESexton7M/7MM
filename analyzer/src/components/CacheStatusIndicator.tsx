@@ -1,59 +1,50 @@
-import React, { useState, useEffect } from 'react';
-import { Clock } from 'lucide-react';
+import type { FC } from 'react';
+import { Clock, RefreshCw } from 'lucide-react';
+import type { CacheStatus } from '../types';
+import { formatDateTime } from '../utils/dates';
+
+interface CacheStatusIndicatorProps {
+  status: CacheStatus | null;
+}
 
 /**
- * Component that displays the status of the Asana data cache
+ * Shows how fresh the server's Asana cache is.
  */
-const CacheStatusIndicator: React.FC = () => {
-  const [cacheStatus, setCacheStatus] = useState<{
-    hasData: boolean,
-    lastUpdated: string | null,
-    projectCount: number,
-    expiresIn: string | null,
-    isPersisted: boolean,
-    isExpired: boolean
-  }>({
-    hasData: false,
-    lastUpdated: null,
-    projectCount: 0,
-    expiresIn: null,
-    isPersisted: false,
-    isExpired: false
-  });
-  
-  // Fetch cache status every 30 seconds
-  useEffect(() => {
-    const fetchCacheStatus = async () => {
-      try {
-        const { getCacheStatus } = await import('../utils/serverCache');
-        setCacheStatus(await getCacheStatus());
-      } catch (err) {
-        console.error('Error fetching cache status:', err);
-      }
-    };
-    
-    // Immediately fetch on mount
-    fetchCacheStatus();
-    
-    // Then fetch every 30 seconds
-    const intervalId = setInterval(fetchCacheStatus, 30000);
-    
-    // Clear interval on unmount
-    return () => clearInterval(intervalId);
-  }, []);
+const CacheStatusIndicator: FC<CacheStatusIndicatorProps> = ({ status }) => {
+  if (!status) return null;
 
-  if (!cacheStatus.hasData) {
-    return null;
+  if (status.refreshInProgress) {
+    return (
+      <div className="flex items-center text-xs sm:text-sm text-emerald-300">
+        <RefreshCw className="h-4 w-4 mr-1 animate-spin" />
+        <span>
+          Server is refreshing from Asana
+          {status.refreshStartedAt && (
+            <span className="hidden sm:inline"> • started {formatDateTime(status.refreshStartedAt)}</span>
+          )}
+        </span>
+      </div>
+    );
   }
 
+  if (!status.hasData) return null;
+  const stale = status.isStale ?? status.isExpired;
+
   return (
-    <div className={`flex items-center text-xs sm:text-sm ${cacheStatus.isExpired ? 'text-orange-400' : 'text-gray-400'}`}>
+    <div className={`flex items-center text-xs sm:text-sm ${stale ? 'text-orange-400' : 'text-gray-400'}`}>
       <Clock className="h-4 w-4 mr-1" />
       <span>
-        {cacheStatus.isExpired ? 'Expired cache: ' : 'Cached '}{cacheStatus.projectCount} projects 
-        <span className="hidden sm:inline"> • Last updated: {cacheStatus.lastUpdated}</span>
-        {cacheStatus.expiresIn && <span className="hidden sm:inline"> • {cacheStatus.isExpired ? cacheStatus.expiresIn : `Expires in: ${cacheStatus.expiresIn}`}</span>}
-        {cacheStatus.isPersisted && <span className="hidden sm:inline text-green-400"> • Saved to browser storage</span>}
+        {stale ? 'Stale cache: ' : 'Cached '}
+        {status.projectCount} projects
+        <span className="hidden sm:inline"> • Last updated: {formatDateTime(status.lastUpdated)}</span>
+        {status.nextRefreshAt && !stale && (
+          <span className="hidden lg:inline"> • Next refresh: {formatDateTime(status.nextRefreshAt)}</span>
+        )}
+        {status.refreshError && (
+          <span className="block text-red-400" title={status.refreshError}>
+            Last refresh failed: {status.refreshError}
+          </span>
+        )}
       </span>
     </div>
   );
