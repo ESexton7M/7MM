@@ -8,13 +8,14 @@
   },
   "scripts": {
     "start": "node app.js",
-    "install:all": "npm install && cd analyzer && npm install",
+    "install:all": "npm install && cd analyzer && npm install --include=dev",
     "build": "cd analyzer && npm run build",
     "dev": "concurrently -k -n server,vite -c blue,green \"cross-env PORT=8080 node app.js\" \"cd analyzer && npm run dev\"",
     "lint": "cd analyzer && npm run lint",
     "refresh": "node -e \"fetch(process.env.URL||'http://localhost:8080/api/cache/refresh',{method:'POST',headers:{'x-refresh-secret':process.env.REFRESH_SECRET||''}}).then(r=>r.json()).then(d=>console.log(d)).catch(e=>{console.error(e);process.exit(1);})\"",
     "test": "node --test test/*.test.js && cd analyzer && npm test",
-    "test:server": "node --test test/*.test.js"
+    "test:server": "node --test test/*.test.js",
+    "deploy": "npm run install:all && npm run build"
   },
   "dependencies": {
     "axios": "^1.7.0",

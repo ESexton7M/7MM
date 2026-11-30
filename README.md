@@ -91,6 +91,7 @@ npm run lint      # ESLint, zero warnings allowed
 
 The repo is set up for Plesk Node.js hosting:
 - `app.js` is the application entry point (`package.json` `"main"`).
+- After new code is pulled, run `npm run deploy` (Plesk → Node.js → **Run script** → `deploy`), then **Restart App**. It installs both packages — including the frontend's build tools, which a plain `npm install` skips when the app is in Production mode — and builds `analyzer/dist`.
 - Plesk's Node app panel sets `PORT` automatically; `app.js` honors it.
 - Set `ASANA_TOKEN`, `GOOGLE_CLIENT_ID`, `ALLOWED_EMAIL_DOMAINS` and `SESSION_SECRET` in **Plesk → Node.js → Custom Environment Variables**, then restart the app.
 - In the Google Cloud console, add your dashboard's URL to the OAuth client's **Authorized JavaScript origins**.
